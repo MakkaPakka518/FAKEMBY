@@ -1052,6 +1052,31 @@ async function resumeEntries(uid, start, limit) {
   return { items: items.slice(Math.max(0, start), Math.max(0, start) + Math.max(1, limit)), total: merged.length };
 }
 
+/* Rex / Forward 聚合时按外部 ID 反查：AnyProviderIdEquals=tmdb.300451,imdb.tt46080257
+   真实 Emby 会只返回命中的条目；以前我们忽略该参数，返回整库列表，
+   Rex 在几十个结果里匹配不上就表现为“没有聚合到”。 */
+async function itemsByProviderIds(values, types, uid) {
+  const vodIds = new Set();
+  for (const raw of values) {
+    const m = /^tmdb\.(\d+)$/i.exec(String(raw).trim());
+    if (!m) continue;
+    const tmdbId = Number(m[1]);
+    if (db) for (const r of db.prepare('SELECT vod_id FROM tmdb_matches WHERE tmdb_id=?').all(tmdbId)) vodIds.add(Number(r.vod_id));
+    for (const [vodId, rec] of tmdbMap) if (Number(rec.tmdbId) === tmdbId) vodIds.add(vodId);
+  }
+  const items = [];
+  for (const vodId of vodIds) {
+    let vod = db ? localVod(vodId) : null;
+    if (!vod) { try { vod = await vodById(vodId); } catch { continue; } }
+    const item = vodItem(vod, uid);
+    const mapped = tmdbMap.get(Number(vodId));
+    if (mapped && mapped.tmdbId) item.ProviderIds = { ...(item.ProviderIds || {}), Tmdb: String(mapped.tmdbId) };
+    if (types.length && !types.includes(item.Type)) continue;
+    items.push(item);
+  }
+  return items;
+}
+
 /* 观看历史：Emby 的“已看”列表会带 IncludeItemTypes=Movie,Episode +
    Filters=IsPlayed + SortBy=DatePlayed。按 userdata 里的播放/标记时间倒序，
    电影和单集都还原成条目（剧集级历史由单集历史自然体现）。 */
@@ -1312,6 +1337,11 @@ async function handleItems(url, uid) {
   }
   /* local DB whenever it holds rows for the scope (even mid-sync);
      live czzy fallback only for scopes with nothing synced yet */
+  const providerIds = (q.get('AnyProviderIdEquals') || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (providerIds.length) {
+    const items = await itemsByProviderIds(providerIds, types, uid);
+    return queryResult(items.slice(start, start + limit), items.length, start);
+  }
   const wantHistory = filters.includes('IsPlayed') && !search && !parentId &&
     (types.includes('Episode') || types.includes('Movie'));
   if (wantHistory) {
