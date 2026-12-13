@@ -9,7 +9,9 @@
    - First run: full sync of every library's metadata into a local
      SQLite DB (node:sqlite built-in, no npm deps), resumable via
      per-library page checkpoints. While a library is still syncing,
-     its list/search requests fall back to live czzy queries.
+     list/search requests serve whatever is already in the local DB;
+     live czzy fallback only for scopes with nothing synced yet
+     (live queries under sync load timed players out).
    - Afterwards: every SYNC_INTERVAL_MIN minutes, only the recently
      changed head pages of each library are fetched (source lists are
      ordered by vod_time desc; fetching stops once a page is older
@@ -169,17 +171,22 @@ function localVod(id) {
 
 /* ---------------- czzy source ---------------- */
 const cache = new Map();
-async function czzy(fields, ttl = 300000) {
+/* opts.timeout/attempts: user-facing calls pass shorter values so a slow
+   source fails fast instead of hanging the player past its timeout;
+   sync keeps the patient defaults. */
+async function czzy(fields, ttl = 300000, opts = {}) {
+  const timeout = opts.timeout || 20000;
+  const attempts = opts.attempts || 3;
   const key = JSON.stringify(fields);
   if (ttl > 0) { const hit = cache.get(key); if (hit && Date.now() - hit.at < ttl) return hit.data; }
   const qs = Object.entries(fields).filter(([, v]) => v !== '' && v != null)
     .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
   let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const res = await fetch(CZZY_API + '?' + qs, {
         headers: { 'User-Agent': UA, Referer: 'https://changzhang.tv/' },
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(timeout),
       });
       if (!res.ok) throw new Error('czzy HTTP ' + res.status);
       const data = await res.json();
@@ -240,7 +247,7 @@ function epCount(vod) {
 async function vodById(id) {
   const local = localVod(id);
   if (local) return local;
-  const data = await czzy({ ac: 'videolist', ids: String(id) });
+  const data = await czzy({ ac: 'videolist', ids: String(id) }, 300000, { timeout: 10000, attempts: 2 });
   const vod = data.list.find(v => String(v.vod_id) === String(id));
   if (!vod) throw Object.assign(new Error('not found'), { status: 404 });
   return vod;
@@ -251,23 +258,23 @@ async function vodDetailById(id, force = false) {
     const row = db.prepare('SELECT json, fetched_at FROM detail_cache WHERE vod_id=?').get(Number(id));
     if (row && Date.now() - row.fetched_at < DETAIL_CACHE_MIN * 60000) return JSON.parse(row.json);
   }
-  const data = await czzy({ ac: 'videolist', ids: String(id) }, 0);
+  const data = await czzy({ ac: 'videolist', ids: String(id) }, 0, { timeout: 10000, attempts: 2 });
   const vod = data.list.find(v => String(v.vod_id) === String(id));
   if (!vod) throw Object.assign(new Error('not found'), { status: 404 });
   if (db) db.prepare('INSERT INTO detail_cache(vod_id,json,fetched_at) VALUES(?,?,?) ON CONFLICT(vod_id) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at')
     .run(Number(id), JSON.stringify(vod), Date.now());
   return vod;
 }
-/* fetch a window [start, start+limit) from a paged (20/page) czzy query (live fallback) */
+/* fetch a window [start, start+limit) from a paged (20/page) czzy query
+   (live fallback). Pages are fetched in parallel with a short timeout:
+   sequential fetching made Limit=99 home queries take 5 page-latencies
+   back to back and blow past player timeouts while sync was running. */
 async function windowOf(fields, start, limit) {
   const pageSize = 20;
   const firstPage = Math.floor(start / pageSize) + 1;
-  const pagesNeeded = Math.ceil((start % pageSize + limit) / pageSize);
-  const datas = [];
-  for (let i = 0; i < Math.min(pagesNeeded, 10); i++) {
-    datas.push(await czzy({ ...fields, pg: firstPage + i }));
-    if (firstPage + i >= Number(datas[0].pagecount || 1)) break;
-  }
+  const pagesNeeded = Math.min(10, Math.ceil((start % pageSize + limit) / pageSize));
+  const datas = await Promise.all(Array.from({ length: pagesNeeded }, (_, i) =>
+    czzy({ ...fields, pg: firstPage + i }, 300000, { timeout: 10000, attempts: 2 })));
   const all = datas.flatMap(d => d.list);
   return { list: all.slice(start % pageSize, start % pageSize + limit), total: Number(datas[0].total || all.length) };
 }
@@ -325,6 +332,7 @@ async function syncLibFull(lib) {
       stats.pages++;
     }
     page += batch.length;
+    await new Promise(r => setImmediate(r)); // never starve request handling between batches
     metaSet('full_next_page_' + lib.type, page);
     metaSet('full_pagecount_' + lib.type, pagecount);
     if (stats.pages % 100 < SYNC_CONCURRENCY)
@@ -427,6 +435,19 @@ function latestLocal(libType, limit) {
   return rows.map(rowToVod);
 }
 const allLibsComplete = () => !!db && SYNC_LIBS.every(l => libComplete(l.type));
+const totalCount = () => db ? Number(db.prepare('SELECT COUNT(*) c FROM items').get().c) : 0;
+const genreCount = type => db ? Number(db.prepare('SELECT COUNT(*) c FROM items WHERE type_id=?').get(type).c) : 0;
+/* Serve from the local DB as soon as it holds rows for the scope, even
+   while the first full sync is still running: partial local data beats
+   live source queries, which under sync load took tens of seconds and
+   timed players out (Rex home: Recursive Limit=99 with no ParentId).
+   Live fallback remains only for scopes with nothing synced yet. */
+function localReadyFor({ libType, genreType }) {
+  if (!db) return false;
+  if (genreType) return libComplete((LIBRARIES.find(l => (SUBGENRES[l.type] || []).some(([t]) => t === genreType)) || {}).type) || genreCount(genreType) > 0;
+  if (libType) return libComplete(libType) || libCount(libType) > 0;
+  return allLibsComplete() || totalCount() > 0;
+}
 
 /* ---------------- Emby item mapping ----------------
    Stable ids: czzy-lib-<type> / czzy-vod-<vod_id> /
@@ -638,14 +659,11 @@ async function handleItems(url, uid) {
       (types.includes('CollectionFolder') || q.get('Recursive') === 'false' && !parentId)) {
     return queryResult(LIBRARIES.map(l => libraryItem(l, uid)), LIBRARIES.length, start);
   }
-  /* local DB when the relevant library finished its full sync;
-     live czzy fallback while syncing (or DB unavailable) */
+  /* local DB whenever it holds rows for the scope (even mid-sync);
+     live czzy fallback only for scopes with nothing synced yet */
   const libType = libMatch ? Number(libMatch[1]) : null;
   const genreType = genreMatch ? Number(genreMatch[1]) : null;
-  const genreLib = genreType ? LIBRARIES.find(l => (SUBGENRES[l.type] || []).some(([t]) => t === genreType)) : null;
-  const localReady = db && (search ? allLibsComplete()
-    : genreType ? (genreLib ? libComplete(genreLib.type) : allLibsComplete())
-    : libType ? libComplete(libType) : allLibsComplete());
+  const localReady = localReadyFor({ libType, genreType });
   if (localReady) {
     const { list, total } = queryLocal({ libType, genreType, search, year, types, start, limit });
     return queryResult(list.map(v => vodItem(v, uid)), total, start);
@@ -819,7 +837,7 @@ const server = http.createServer(async (req, res) => {
       const limit = Math.min(100, Number(url.searchParams.get('Limit') || 16));
       const lib = /^czzy-lib-(\d+)$/.exec(parentId);
       const libType = lib ? Number(lib[1]) : null;
-      if (db && (libType ? libComplete(libType) : allLibsComplete()))
+      if (localReadyFor({ libType }))
         return send(res, 200, latestLocal(libType, limit).map(v => vodItem(v, uid))); // true新入库序
       const { list } = await windowOf(lib ? { ac: 'videolist', t: lib[1] } : { ac: 'videolist' }, 0, limit);
       return send(res, 200, list.map(v => vodItem(v, uid)));
@@ -854,7 +872,7 @@ const server = http.createServer(async (req, res) => {
     if (path === '/Search/Hints') {
       const term = url.searchParams.get('SearchTerm') || '';
       if (!term) return send(res, 200, { SearchHints: [], TotalRecordCount: 0 });
-      const { list, total } = allLibsComplete()
+      const { list, total } = localReadyFor({})
         ? queryLocal({ search: term, start: 0, limit: 20 })
         : await windowOf({ ac: 'videolist', wd: term }, 0, 20);
       return send(res, 200, { SearchHints: list.map(v => { const it = vodItem(v, uid);
