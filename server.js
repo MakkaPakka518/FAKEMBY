@@ -531,11 +531,16 @@ function seasonItem(vod, uid) {
 }
 function episodeItem(vod, ep, uid) {
   const id = 'czzy-ep-' + vod.vod_id + '-' + ep.index;
+  const sources = mediaSources(id, ep);
   return { ...baseItem(vod), Id: id, Name: ep.label, Type: 'Episode', MediaType: 'Video',
     IndexNumber: ep.number, ParentIndexNumber: 1,
     ParentId: 'czzy-season-' + vod.vod_id, SeasonId: 'czzy-season-' + vod.vod_id, SeasonName: '第 1 季',
     SeriesId: 'czzy-vod-' + vod.vod_id, SeriesName: clean(vod.vod_name),
-    SeriesPrimaryImageTag: imageTags(vod).Primary, UserData: ud(id, uid) };
+    SeriesPrimaryImageTag: imageTags(vod).Primary, UserData: ud(id, uid),
+    /* Rex 在剧集详情页直接看 MediaSources 判断“有没有资源”，
+       不像 SenPlayer 会再调 PlaybackInfo；这里提前带上播放源。 */
+    Container: 'm3u8', Path: sources[0] ? sources[0].Path : undefined,
+    MediaSources: sources, MediaStreams: sources[0] ? sources[0].MediaStreams : undefined };
 }
 function libraryItem(lib, uid) {
   return { Name: lib.name, ServerId: SERVER_ID, Id: 'czzy-lib-' + lib.type, Type: 'CollectionFolder',
