@@ -125,7 +125,10 @@ TMDB 作品聚合的播放器能把本服务的内容并进同一部电影/剧�
 - PlaybackInfo 返回多线路 MediaSources，DirectStreamUrl = czzy m3u8 直链
   （share 链接已映射为 /play/.../index.m3u8）；`/Videos/{id}/stream` 302 到直链
 - 海报走 `/Items/{id}/Images/Primary` 代理（带 Referer），1 天缓存头
-- 收藏/已看/进度上报（Sessions/Playing、PlayedItems、FavoriteItems）存本地库
+- 收藏/已看/播放进度（Sessions/Playing、Playing/Progress、Playing/Stopped、
+  PlayedItems、FavoriteItems、UserData）全部落本地库；剧集进度同时镜像到 Series
+- `Items/Resume` 按最近观看倒序返回未看完的电影/剧集（同一部剧只留最近一集），
+  `Shows/NextUp` 返回该剧下一集；`PlayedPercentage` 仅在播放器上报过时长时给出
 - 开启 TMDB 聚合匹配后，Movie / Series 额外输出 `ProviderIds.Tmdb`；Season /
   Episode 不重复带同一个 Tmdb ID
 
@@ -137,7 +140,7 @@ Users/{id}/Items（ParentId/StartIndex/Limit/SearchTerm/GenreIds/IncludeItemType
 Items/{id}、Shows/{id}/Seasons|Episodes、Genres、Search/Hints、Items/Latest、
 Items/{id}/Images/Primary|Backdrop、Items/{id}/PlaybackInfo（GET/POST）、
 Videos/{id}/stream|master.m3u8、Sessions/Playing(/Progress|/Stopped)、
-PlayedItems/FavoriteItems/UserData、Resume/NextUp/Suggestions/Similar（空）、
+PlayedItems/FavoriteItems/UserData、Resume、NextUp、Suggestions/Similar（空）、
 Library/VirtualFolders|MediaFolders、LiveTv 空、`/emby` 前缀兼容、
 Sync/Status、Sync/Run（本服务自有，非 Emby 标准）。
 
@@ -147,5 +150,6 @@ Sync/Status、Sync/Run（本服务自有，非 Emby 标准）。
   某个播放器连不上时看服务日志里 `unhandled` 行，把缺的接口补上即可
 - 无转码：播放器必须能直放 HLS（主流播放器都可以）；画质由 czzy 线路决定
 - 列表排序固定为源站更新序，SortBy 参数忽略；总集数/时长源站不给，不编造
+  （播放进度条依赖播放器上报的 RunTimeTicks，播放器没上报时不显示百分比）
 - 本地搜索匹配片名/别名；全量同步完成前搜索走源站
 - czzy 接口/播放域名轮换时改 `CZZY_API`；播放域名在源数据里，不写死

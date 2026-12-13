@@ -943,7 +943,7 @@ function userFlagVodIds(uid, flag) {
   for (const [key, d] of userData) {
     if (!key.startsWith(prefix) || !d) continue;
     const hit = flag === 'IsResumable'
-      ? Number(d.PlaybackPositionTicks || 0) > 0
+      ? Number(d.PlaybackPositionTicks || 0) > 0 && !d.Played
       : !!d[flag];
     if (!hit) continue;
     const id = key.slice(prefix.length);
@@ -958,8 +958,122 @@ function userFlagVodIds(uid, flag) {
 }
 function ud(id, uid) {
   const d = userData.get((uid || 'legacy') + '|' + id) || {};
-  return { PlaybackPositionTicks: d.PlaybackPositionTicks || 0, PlayCount: d.PlayCount || 0,
+  const runtime = Number(d.RunTimeTicks || 0);
+  const pos = Number(d.PlaybackPositionTicks || 0);
+  const result = { PlaybackPositionTicks: pos, PlayCount: d.PlayCount || 0,
     IsFavorite: !!d.IsFavorite, Played: !!d.Played, LastPlayedDate: d.LastPlayedDate || null };
+  if (runtime > 0 && pos > 0 && !d.Played) result.PlayedPercentage = Math.min(99.9, Math.round(pos * 1000 / runtime) / 10);
+  return result;
+}
+function storedRuntime(uid, id) {
+  const n = Number((userData.get((uid || 'legacy') + '|' + id) || {}).RunTimeTicks || 0);
+  return n > 0 ? n : undefined;
+}
+
+/* ---------------- playback progress (继续观看) ----------------
+   以前 /Sessions/Playing* 直接吞掉请求不落库，Resume 又固定返回空，
+   所以所有播放器都看不到“继续观看”。这里把上报的位置/时长落进
+   userdata，Resume / NextUp 再按最近观看时间倒序吐回来。
+   剧集上报同时镜像到 Series，剧集卡片也能显示进度。 */
+const playSessionItem = new Map(); // PlaySessionId -> { itemId, at }
+function recordPlayReport(uid, body, kind) {
+  const np = (body && body.NowPlayingItem) || {};
+  const psid = String((body && body.PlaySessionId) || '');
+  const rawId = String((body && body.ItemId) || np.Id || '');
+  const pos = Number((body && body.PositionTicks != null) ? body.PositionTicks
+    : ((body && body.PlayState || {}).PositionTicks || 0)) || 0;
+  const runtime = Number(np.RunTimeTicks || (body && body.RunTimeTicks) || 0) || 0;
+  if (psid && rawId) playSessionItem.set(psid, { itemId: rawId, at: Date.now() });
+  let id = rawId || ((playSessionItem.get(psid) || {}).itemId || '');
+  if (id.startsWith('czzy-season-')) id = 'czzy-vod-' + id.slice('czzy-season-'.length);
+  if (!/^(czzy-(vod|season)-\d+|czzy-ep-\d+-\d+)$/.test(id)) return false;
+  const key = uid + '|' + id;
+  const d = { ...(userData.get(key) || {}) };
+  const now = new Date().toISOString();
+  d.LastPlayedDate = now; d.LastPlayedAt = Date.now();
+  if (runtime > 0) d.RunTimeTicks = runtime;
+  if (kind === 'stop') {
+    if (pos > 0 && runtime > 0 && pos >= runtime * 0.9) {
+      d.Played = true; d.PlaybackPositionTicks = 0;
+      d.PlayCount = Number(d.PlayCount || 0) + 1;
+    } else {
+      d.PlaybackPositionTicks = pos > 0 ? pos : 0;
+      d.Played = false;
+    }
+    if (psid) playSessionItem.delete(psid);
+  } else if (pos > 0) {
+    d.PlaybackPositionTicks = pos;
+    d.Played = false;
+  }
+  userData.set(key, d); saveUserData(uid, id);
+  const ep = /^czzy-ep-(\d+)-\d+$/.exec(id);
+  if (ep) {
+    const seriesId = 'czzy-vod-' + ep[1];
+    const skey = uid + '|' + seriesId;
+    const sd = { ...(userData.get(skey) || {}) };
+    sd.Played = false;
+    sd.PlaybackPositionTicks = d.Played ? 0 : (Number(d.PlaybackPositionTicks || 0) || 0);
+    sd.LastPlayedDate = now; sd.LastPlayedAt = Date.now();
+    userData.set(skey, sd); saveUserData(uid, seriesId);
+  }
+  return true;
+}
+
+async function resumeEntries(uid, start, limit) {
+  const prefix = (uid || 'legacy') + '|';
+  const episodes = new Map(); // vodId -> { id, at }
+  const series = [];
+  const movies = [];
+  for (const [key, d] of userData) {
+    if (!key.startsWith(prefix) || !d) continue;
+    if (d.Played) continue;
+    if (!Number(d.PlaybackPositionTicks || 0)) continue;
+    const id = key.slice(prefix.length);
+    const at = Number(d.LastPlayedAt || Date.parse(d.LastPlayedDate || '') || 0);
+    let m = /^czzy-ep-(\d+)-\d+$/.exec(id);
+    if (m) {
+      const old = episodes.get(m[1]);
+      if (!old || at > old.at) episodes.set(m[1], { id, at });
+      continue;
+    }
+    m = /^czzy-vod-(\d+)$/.exec(id);
+    if (!m) continue;
+    const vod = db ? localVod(m[1]) : null;
+    if (vod && !isMovie(vod)) series.push({ id, at, vodId: m[1] });
+    else movies.push({ id, at });
+  }
+  const bySeries = [...episodes.entries()].map(([vodId, v]) => ({ id: v.id, at: v.at, vodId }));
+  const seriesOnly = series.filter(s => !episodes.has(s.vodId));
+  const merged = [...movies, ...bySeries, ...seriesOnly].sort((a, b) => b.at - a.at);
+  const picked = merged.slice(0, Math.max(0, start) + Math.max(1, limit));
+  const items = [];
+  for (const e of picked) { try { items.push(await itemById(e.id, uid)); } catch {} }
+  return { items: items.slice(Math.max(0, start), Math.max(0, start) + Math.max(1, limit)), total: merged.length };
+}
+
+async function nextUpItems(uid, limit) {
+  const prefix = (uid || 'legacy') + '|';
+  const byVod = new Map();
+  for (const [key, d] of userData) {
+    if (!key.startsWith(prefix) || !d) continue;
+    const m = /^czzy-ep-(\d+)-(\d+)$/.exec(key.slice(prefix.length));
+    if (!m) continue;
+    if (!Number(d.PlaybackPositionTicks || 0) && !d.Played) continue;
+    const at = Number(d.LastPlayedAt || Date.parse(d.LastPlayedDate || '') || 0);
+    const old = byVod.get(m[1]);
+    if (!old || at > old.at) byVod.set(m[1], { index: Number(m[2]), at });
+  }
+  const items = [];
+  for (const [vodId, info] of [...byVod.entries()].sort((a, b) => b[1].at - a[1].at)) {
+    if (items.length >= limit) break;
+    try {
+      const vod = await vodDetailById(vodId);
+      const eps = episodesOf(vod);
+      const nextEp = eps[info.index + 1];
+      if (nextEp) items.push(episodeItem(vod, nextEp, uid));
+    } catch {}
+  }
+  return items;
 }
 function imageTags(vod) {
   return vod.vod_pic ? { Primary: crypto.createHash('md5').update(vod.vod_pic).digest('hex') } : {};
@@ -999,7 +1113,7 @@ function vodItem(vod, uid) {
     IsFolder: !movie, ParentId: 'czzy-lib-' + parentType,
     ChildCount: count, RecursiveItemCount: count,
     Status: movie ? undefined : (Number(vod.vod_isend) ? 'Ended' : 'Continuing'),
-    UserData: ud(id, uid),
+    UserData: ud(id, uid), RunTimeTicks: storedRuntime(uid, id),
   };
   if (TMDB_ENABLED) {
     const mapped = tmdbMap.get(Number(vod.vod_id));
@@ -1021,6 +1135,7 @@ function episodeItem(vod, ep, uid) {
     ParentId: 'czzy-season-' + vod.vod_id, SeasonId: 'czzy-season-' + vod.vod_id, SeasonName: '第 1 季',
     SeriesId: 'czzy-vod-' + vod.vod_id, SeriesName: clean(vod.vod_name),
     SeriesPrimaryImageTag: imageTags(vod).Primary, UserData: ud(id, uid),
+    RunTimeTicks: storedRuntime(uid, id),
     /* Rex 在剧集详情页直接看 MediaSources 判断“有没有资源”，
        不像 SenPlayer 会再调 PlaybackInfo；这里提前带上播放源。 */
     Container: 'm3u8', Path: sources[0] ? sources[0].Path : undefined,
@@ -1795,8 +1910,8 @@ const server = http.createServer(async (req, res) => {
       if (loginUser) {
         return send(res, 200, { User: userObj(loginUser), SessionInfo: { Id: crypto.randomUUID(), UserId: loginUser.id,
           UserName: loginUser.username, Client: 'FakeEmby', DeviceName: 'FakeEmby', DeviceId: 'fake-emby',
-          ApplicationVersion: '1.0.0', IsActive: true, SupportsMediaControl: false, SupportsRemoteControl: false,
-          NowPlayingItem: null, PlayState: { CanSeek: false, IsPaused: false, IsMuted: false, RepeatMode: 'RepeatNone' },
+          ApplicationVersion: '1.0.0', IsActive: true, SupportsMediaControl: true, SupportsRemoteControl: true,
+          NowPlayingItem: null, PlayState: { CanSeek: true, IsPaused: false, IsMuted: false, RepeatMode: 'RepeatNone', PositionTicks: 0 },
           AdditionalUsers: [], ServerId: SERVER_ID },
           AccessToken: tokenFor(loginUser), ServerId: SERVER_ID });
       }
@@ -1829,7 +1944,18 @@ const server = http.createServer(async (req, res) => {
       const { list } = await windowOf(lib ? { ac: 'videolist', t: lib[1] } : { ac: 'videolist' }, 0, limit);
       return send(res, 200, list.map(v => vodItem(v, uid)));
     }
-    if (/^\/Users\/[^/]+\/Items\/Resume$/.test(path) || path === '/Shows/NextUp' || /^\/Users\/[^/]+\/Suggestions$/.test(path))
+    if ((m = /^\/Users\/[^/]+\/Items\/Resume$/.exec(path))) {
+      const start = Math.max(0, Number(url.searchParams.get('StartIndex') || 0));
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('Limit') || 20)));
+      const { items, total } = await resumeEntries(uid, start, limit);
+      return send(res, 200, queryResult(items, total, start));
+    }
+    if (path === '/Shows/NextUp') {
+      const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('Limit') || 20)));
+      const items = await nextUpItems(uid, limit);
+      return send(res, 200, queryResult(items, items.length, 0));
+    }
+    if (/^\/Users\/[^/]+\/Suggestions$/.test(path))
       return send(res, 200, queryResult([], 0, 0));
     if (/^\/Users\/[^/]+\/Items$/.test(path) || path === '/Items')
       return send(res, 200, await handleItems(url, uid));
@@ -1901,14 +2027,26 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(302, { Location: target });
       return res.end();
     }
-    if (path.startsWith('/Sessions/Playing')) { await readBody(req); return send(res, 204, null); }
+    if (path.startsWith('/Sessions/Playing')) {
+      let body = {};
+      try { body = await readBody(req); } catch {}
+      const kind = path.endsWith('/Stopped') ? 'stop' : (path.endsWith('/Progress') ? 'progress' : 'start');
+      recordPlayReport(uid, body, kind);
+      return send(res, 204, null);
+    }
     if ((m = /^\/Users\/[^/]+\/(FavoriteItems|PlayedItems)\/([^/]+)$/.exec(path))) {
       const d = userData.get(uid + '|' + m[2]) || {};
       if (m[1] === 'FavoriteItems') d.IsFavorite = method !== 'DELETE';
-      else { d.Played = method !== 'DELETE'; d.LastPlayedDate = new Date().toISOString(); }
+      else {
+        d.LastPlayedDate = new Date().toISOString(); d.LastPlayedAt = Date.now();
+        if (method === 'DELETE') { d.Played = false; d.PlaybackPositionTicks = 0; }
+        else { d.Played = true; d.PlaybackPositionTicks = 0; d.PlayCount = Number(d.PlayCount || 0) + 1; }
+      }
       userData.set(uid + '|' + m[2], d); saveUserData(uid, m[2]);
       return send(res, 200, ud(m[2], uid));
     }
+    if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)\/UserData$/.exec(path)) && method === 'GET')
+      return send(res, 200, ud(m[1], uid));
     if (/^\/Users\/[^/]+\/Items\/[^/]+\/UserData$/.test(path) && method === 'POST') {
       const id = path.split('/')[4];
       const body = await readBody(req);
