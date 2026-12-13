@@ -81,6 +81,7 @@ try {
     CREATE INDEX IF NOT EXISTS idx_items_lib ON items(type_id_1, vod_time DESC, vod_id DESC);
     CREATE INDEX IF NOT EXISTS idx_items_genre ON items(type_id, vod_time DESC, vod_id DESC);
     CREATE INDEX IF NOT EXISTS idx_items_latest ON items(first_seen_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_items_type_seen ON items(type_id_1, first_seen_at DESC, vod_id DESC);
     /* 首页/Rex 的 Items 请求通常没有 ParentId，只按 vod_time 排序。
        没有这个索引时 SQLite 会扫描整张 items（含 json）再临时排序，
        十万级条目在 EBS 上会把磁盘读满，请求 backlog 后表现为“连不上”。 */
@@ -88,6 +89,10 @@ try {
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS detail_cache(vod_id INTEGER PRIMARY KEY, json TEXT, fetched_at INTEGER);
     CREATE TABLE IF NOT EXISTS userdata(item_id TEXT PRIMARY KEY, json TEXT);
+    CREATE TABLE IF NOT EXISTS tmdb_matches(
+      vod_id INTEGER PRIMARY KEY, tmdb_id INTEGER NOT NULL, media_type TEXT NOT NULL,
+      season INTEGER, source TEXT, title TEXT, year INTEGER, matched_at INTEGER);
+    CREATE INDEX IF NOT EXISTS idx_tmdb_matches_tmdb ON tmdb_matches(tmdb_id);
     CREATE TABLE IF NOT EXISTS users(
       id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
       salt TEXT NOT NULL, pass_hash TEXT NOT NULL, created_at INTEGER);`);
@@ -105,6 +110,34 @@ try {
 const metaGet = k => { if (!db) return null; const r = db.prepare('SELECT value FROM meta WHERE key=?').get(k); return r ? r.value : null; };
 const metaSet = (k, v) => { if (db) db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)); };
 if (db) { const savedServerName = metaGet('server_name'); if (savedServerName) SERVER_NAME = savedServerName; }
+
+/* ---------------- TMDB aggregation matching state ---------------- */
+const TMDB_TYPES = [1, 2, 3, 4]; // 电影、连续剧、综艺、动漫
+const TMDB_BASE = process.env.TMDB_BASE || 'https://api.themoviedb.org/3';
+const TMDB_DELAY_MS = Math.max(120, Number(process.env.TMDB_DELAY_MS || 320));
+let TMDB_KEY = db ? String(metaGet('tmdb_api_key') || '') : '';
+let TMDB_ENABLED = !!db && metaGet('tmdb_enabled') === '1';
+const tmdbMap = new Map();
+if (db) {
+  for (const r of db.prepare('SELECT vod_id,tmdb_id,media_type,season,source,title,year,matched_at FROM tmdb_matches').all()) {
+    tmdbMap.set(Number(r.vod_id), {
+      tmdbId: Number(r.tmdb_id), mediaType: r.media_type, season: Number(r.season) || 0,
+      source: r.source || 'auto', title: r.title || '', year: Number(r.year) || 0, matchedAt: Number(r.matched_at) || 0,
+    });
+  }
+}
+function readTmdbCursor() {
+  try { const v = JSON.parse(metaGet('tmdb_full_cursor') || 'null'); return v && Number(v.firstSeen) >= 0 && Number(v.vodId) > 0 ? { firstSeen: Number(v.firstSeen), vodId: Number(v.vodId) } : null; }
+  catch { return null; }
+}
+let tmdbFull = { running: false, stopRequested: false, started: metaGet('tmdb_full_started') === '1',
+  done: metaGet('tmdb_full_done') === '1', cursor: readTmdbCursor(), processed: 0, matched: 0,
+  failed: 0, skipped: 0, total: 0, current: '', startedAt: null, finishedAt: null, error: '' };
+let tmdbInc = { running: false, stopRequested: false, cursor: readTmdbIncCursor(),
+  since: Number(metaGet('tmdb_incremental_since') || 0),
+  processed: 0, matched: 0, failed: 0, lastRunAt: null, error: '' };
+const tmdbInFlight = new Set();
+let tmdbIncTimer = null;
 const libComplete = type => !!db && metaGet('full_done_' + type) === '1';
 /* COUNT(*) on 12 万条 items 仍会扫一遍索引；首页会并发打很多
    Items 请求，逐个 count 会把本来已经变小的 I/O 又叠起来。
@@ -279,6 +312,385 @@ function epCount(vod) {
   if (vod.vod_play_url) return episodesOf(vod).length;
   return Number(vod.vod_serial) || Number(vod.vod_total) || undefined;
 }
+
+/* ---------------- TMDB aggregation matching ----------------
+   只在显式开启且配置 Key 后运行。匹配结果写入 tmdb_matches，
+   Emby 的 Movie/Series 通过 ProviderIds.Tmdb 暴露，Forward/Rex 才能做聚合。
+   全量扫描按 first_seen_at DESC 从新入库向旧库走，可随时停止；
+   增量游标独立保存，不受全量停止影响。 */
+const tmdbSleep = ms => new Promise(r => setTimeout(r, ms));
+const tmdbSearchCache = new Map();
+const tmdbSeasonCache = new Map();
+
+function tmdbKeyOf(k) {
+  const key = String(k == null ? TMDB_KEY : k).trim().replace(/^Bearer\s+/i, '').trim();
+  if (!key) throw Object.assign(new Error('请先填写 TMDB API Key'), { status: 400 });
+  return key;
+}
+async function tmdbGet(path, params = {}, key = TMDB_KEY, attempt = 0) {
+  const apiKey = tmdbKeyOf(key);
+  const u = new URL(TMDB_BASE + path);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, String(v));
+  const headers = { accept: 'application/json' };
+  if (apiKey.startsWith('eyJ')) headers.Authorization = 'Bearer ' + apiKey;
+  else u.searchParams.set('api_key', apiKey);
+  let res;
+  try {
+    res = await fetch(u, { headers, signal: AbortSignal.timeout(20000) });
+  } catch (e) {
+    const err = new Error('TMDB 请求失败：' + (e && e.message ? e.message : '网络错误'));
+    err.status = 502; throw err;
+  }
+  if (res.status === 429 && attempt < 2) {
+    const retry = Number(res.headers.get('retry-after')) || (attempt + 1) * 3;
+    await tmdbSleep(Math.min(10000, retry * 1000));
+    return tmdbGet(path, params, key, attempt + 1);
+  }
+  if (!res.ok) {
+    let detail = '';
+    try { const d = await res.json(); detail = d.status_message || d.message || ''; } catch {}
+    const err = new Error('TMDB HTTP ' + res.status + (detail ? '：' + detail : ''));
+    err.status = res.status === 401 ? 401 : (res.status === 404 ? 404 : 502);
+    throw err;
+  }
+  return await res.json();
+}
+async function tmdbValidateKey(key) {
+  try { await tmdbGet('/configuration', {}, key); return true; }
+  catch (e) {
+    if (e.status === 401) throw Object.assign(new Error('TMDB API Key 无效或无权限'), { status: 400 });
+    throw e;
+  }
+}
+async function tmdbSaveKey(key) {
+  const k = String(key || '').trim().replace(/^Bearer\s+/i, '').trim();
+  if (!k) return false;
+  await tmdbValidateKey(k);
+  if (db) metaSet('tmdb_api_key', k);
+  TMDB_KEY = k;
+  return true;
+}
+function readTmdbIncCursor() {
+  try {
+    const v = JSON.parse(metaGet('tmdb_incremental_cursor') || 'null');
+    if (v && Number(v.firstSeen) >= 0 && Number(v.vodId) >= 0) return { firstSeen: Number(v.firstSeen), vodId: Number(v.vodId) };
+  } catch {}
+  const since = Number(metaGet('tmdb_incremental_since') || 0);
+  return since > 0 ? { firstSeen: since, vodId: 0 } : null;
+}
+function tmdbIncCursor() {
+  if (!tmdbInc.cursor) tmdbInc.cursor = readTmdbIncCursor();
+  return tmdbInc.cursor;
+}
+function setTmdbIncCursor(cursor) {
+  tmdbInc.cursor = cursor;
+  if (db) {
+    metaSet('tmdb_incremental_cursor', JSON.stringify(cursor));
+    metaSet('tmdb_incremental_since', cursor.firstSeen);
+  }
+}
+function tmdbEligibleCount() { return db ? localCount('WHERE type_id_1 IN (1,2,3,4)') : 0; }
+function tmdbMatchedCount() {
+  if (!db) return 0;
+  return Number(db.prepare('SELECT COUNT(*) c FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 IN (1,2,3,4)').get().c);
+}
+function tmdbStatus() {
+  return {
+    enabled: TMDB_ENABLED, keySet: !!TMDB_KEY, eligible: tmdbEligibleCount(), matched: tmdbMatchedCount(),
+    full: { running: tmdbFull.running, stopRequested: tmdbFull.stopRequested, started: tmdbFull.started,
+      done: tmdbFull.done, cursor: !!tmdbFull.cursor, processed: tmdbFull.processed, matched: tmdbFull.matched,
+      failed: tmdbFull.failed, skipped: tmdbFull.skipped, total: tmdbFull.total,
+      current: tmdbFull.current, startedAt: tmdbFull.startedAt, finishedAt: tmdbFull.finishedAt, error: tmdbFull.error },
+    incremental: { running: tmdbInc.running, since: tmdbInc.cursor ? tmdbInc.cursor.firstSeen : 0,
+      processed: tmdbInc.processed, matched: tmdbInc.matched, failed: tmdbInc.failed,
+      lastRunAt: tmdbInc.lastRunAt, error: tmdbInc.error },
+  };
+}
+function tmdbNormTitle(value) {
+  return String(value == null ? '' : value).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '');
+}
+function tmdbStripQuality(value) {
+  return String(value == null ? '' : value)
+    .replace(/普通话版?|国语版?|粤语版?|日语版?|英语版?|中配版?|原声版?|台配版?|港配版?/g, '')
+    .replace(/未删减版?|修复版?|重映版?|完整版|导演剪辑版|加更版|会员版|抢先版|高清版?|超清版?|蓝光版?|tc版?/gi, '')
+    .replace(/\b(?:hd|bluray|blu-ray|web-?dl|hdtv|4k|2160p|1080p|720p)\b/gi, '');
+}
+function tmdbBaseTitle(value) {
+  return tmdbNormTitle(tmdbStripQuality(value).replace(/第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季部篇]/g, ''));
+}
+function tmdbSeasonOf(value) {
+  const m = /第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部期]/.exec(String(value || ''));
+  if (!m) return 1;
+  if (/^\d+$/.test(m[1])) return Number(m[1]);
+  const digits = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+  if (m[1] === '十') return 10;
+  if (m[1].length === 1) return digits[m[1]] || 1;
+  if (m[1][0] === '十') return 10 + (digits[m[1][1]] || 0);
+  if (m[1][1] === '十') return (digits[m[1][0]] || 0) * 10 + (digits[m[1][2]] || 0);
+  return 1;
+}
+function tmdbTitleScore(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.includes(b) || b.includes(a)) return 0.6 + 0.35 * Math.min(a.length, b.length) / Math.max(a.length, b.length);
+  const grams = text => { const out = new Set(); for (let i = 0; i < text.length - 1; i++) out.add(text.slice(i, i + 2)); if (text.length === 1) out.add(text); return out; };
+  const ga = grams(a), gb = grams(b); let shared = 0;
+  for (const g of ga) if (gb.has(g)) shared++;
+  return ga.size && gb.size ? shared / (ga.size + gb.size - shared) : 0;
+}
+function tmdbYearOf(value) { return Number(String(value || '').slice(0, 4)) || 0; }
+function tmdbSourceYear(vod) {
+  return tmdbYearOf(vod.vod_year) || tmdbYearOf(vod.vod_pubdate) || 0;
+}
+function tmdbSourceType(vod) { return isMovie(vod) ? 'movie' : 'tv'; }
+function tmdbSourceSeason(vod) { return isMovie(vod) ? 0 : tmdbSeasonOf(vod.vod_name); }
+async function tmdbSeasonYear(tvId, season) {
+  if (!season) return 0;
+  const key = String(tvId) + ':' + String(season);
+  if (tmdbSeasonCache.has(key)) return tmdbSeasonCache.get(key);
+  let year = 0;
+  try {
+    const d = await tmdbGet('/tv/' + tvId + '/season/' + season, { language: 'zh-CN' });
+    year = tmdbYearOf(d && d.air_date);
+  } catch (e) { if (e.status !== 404) throw e; }
+  if (tmdbSeasonCache.size > 500) tmdbSeasonCache.clear();
+  tmdbSeasonCache.set(key, year);
+  return year;
+}
+async function tmdbSearchCandidates(vod, type) {
+  const queries = [];
+  const base = tmdbBaseTitle(vod.vod_name);
+  if (base) queries.push(base);
+  const full = clean(vod.vod_name);
+  if (full && full !== base) queries.push(full);
+  const endpoint = type === 'movie' ? '/search/movie' : '/search/tv';
+  const out = new Map();
+  for (const query of queries) {
+    const cacheKey = type + '|' + query;
+    let data;
+    if (tmdbSearchCache.has(cacheKey)) data = tmdbSearchCache.get(cacheKey);
+    else {
+      const params = { query, language: 'zh-CN', include_adult: 'false' };
+      data = await tmdbGet(endpoint, params);
+      if (tmdbSearchCache.size > 300) tmdbSearchCache.clear();
+      tmdbSearchCache.set(cacheKey, data);
+    }
+    for (const item of (data.results || [])) {
+      const names = [item.title, item.name, item.original_title, item.original_name].filter(Boolean);
+      let score = 0;
+      for (const n of names) score = Math.max(score, tmdbTitleScore(base || full, tmdbBaseTitle(n)));
+      if (score < 0.72) continue;
+      const old = out.get(item.id);
+      if (!old || score > old.score) out.set(item.id, { item, score });
+    }
+    if (out.size >= 8) break;
+  }
+  return [...out.values()].sort((a, b) => b.score - a.score ||
+    (Number(b.item.popularity || 0) - Number(a.item.popularity || 0))).slice(0, 8);
+}
+async function tmdbAutoMatch(vod) {
+  const type = tmdbSourceType(vod);
+  const season = type === 'tv' ? tmdbSourceSeason(vod) : 0;
+  const year = tmdbSourceYear(vod);
+  const candidates = await tmdbSearchCandidates(vod, type);
+  let best = null, bestScore = 0, bestYearDiff = Infinity;
+  for (const { item, score } of candidates) {
+    const firstYear = tmdbYearOf(type === 'movie' ? item.release_date : item.first_air_date);
+    let expectedYear = firstYear;
+    if (type === 'tv') {
+      if (item.number_of_seasons && season > Number(item.number_of_seasons)) continue;
+      if (season > 1) expectedYear = await tmdbSeasonYear(item.id, season);
+      if (expectedYear && year && Math.abs(year - expectedYear) > 1) continue;
+      if (!expectedYear && firstYear && year && year < firstYear - 1) continue;
+    } else if (firstYear && year && Math.abs(year - firstYear) > 1) continue;
+    const diff = year && expectedYear ? Math.abs(year - expectedYear) : 999;
+    if (score > bestScore || (score === bestScore && diff < bestYearDiff)) {
+      bestScore = score; bestYearDiff = diff; best = item;
+    }
+  }
+  if (!best) return null;
+  return { tmdbId: Number(best.id), mediaType: type, season,
+    title: clean(best.title || best.name || best.original_title || best.original_name),
+    year: tmdbYearOf(type === 'movie' ? best.release_date : best.first_air_date), score: bestScore };
+}
+async function tmdbManualMatch(vod, id, mediaType) {
+  const n = Number(String(id || '').replace(/[^0-9]/g, ''));
+  if (!n) throw Object.assign(new Error('TMDB ID 必须是正整数'), { status: 400 });
+  const preferred = mediaType === 'movie' || mediaType === 'tv' ? mediaType : tmdbSourceType(vod);
+  const types = mediaType ? [preferred] : [preferred, preferred === 'movie' ? 'tv' : 'movie'];
+  let lastErr = null, chosen = null, details = null;
+  for (const type of types) {
+    try {
+      details = await tmdbGet('/' + type + '/' + n, { language: 'zh-CN' });
+      chosen = type; break;
+    } catch (e) { lastErr = e; if (e.status !== 404) throw e; }
+  }
+  if (!chosen) throw Object.assign(new Error('TMDB ID 不存在，或类型不匹配'), { status: 404 });
+  return { tmdbId: n, mediaType: chosen, season: chosen === 'tv' ? tmdbSourceSeason(vod) : 0,
+    title: clean(details.title || details.name || details.original_title || details.original_name),
+    year: tmdbYearOf(chosen === 'movie' ? details.release_date : details.first_air_date), score: 1 };
+}
+function saveTmdbMatch(vod, match, source) {
+  const id = Number(vod.vod_id);
+  const rec = { tmdbId: Number(match.tmdbId), mediaType: match.mediaType,
+    season: Number(match.season) || 0, source: source || 'auto', title: clean(match.title || ''),
+    year: Number(match.year) || 0, matchedAt: Date.now() };
+  if (db) db.prepare(`INSERT INTO tmdb_matches(vod_id,tmdb_id,media_type,season,source,title,year,matched_at)
+    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(vod_id) DO UPDATE SET tmdb_id=excluded.tmdb_id,
+    media_type=excluded.media_type, season=excluded.season, source=excluded.source,
+    title=excluded.title, year=excluded.year, matched_at=excluded.matched_at`)
+    .run(id, rec.tmdbId, rec.mediaType, rec.season, rec.source, rec.title, rec.year, rec.matchedAt);
+  tmdbMap.set(id, rec);
+  return rec;
+}
+async function tmdbMatchVod(vod, opts = {}) {
+  if (!TMDB_ENABLED) throw Object.assign(new Error('TMDB 聚合匹配未开启'), { status: 400 });
+  if (!TMDB_KEY) throw Object.assign(new Error('请先填写 TMDB API Key'), { status: 400 });
+  const id = Number(vod.vod_id);
+  const existing = tmdbMap.get(id);
+  if (existing && !opts.force) return existing;
+  if (tmdbInFlight.has(id)) return null;
+  tmdbInFlight.add(id);
+  try {
+    const match = opts.manualId
+      ? await tmdbManualMatch(vod, opts.manualId, opts.manualType)
+      : await tmdbAutoMatch(vod);
+    if (!match) return null;
+    return saveTmdbMatch(vod, match, opts.manualId ? 'manual' : 'auto');
+  } finally { tmdbInFlight.delete(id); }
+}
+function startTmdbFull(reset = false) {
+  if (!TMDB_ENABLED) throw Object.assign(new Error('TMDB 聚合匹配未开启'), { status: 400 });
+  if (!TMDB_KEY) throw Object.assign(new Error('请先填写 TMDB API Key'), { status: 400 });
+  if (tmdbFull.running) return false;
+  if (tmdbFull.done && !reset) return false;
+  if (reset) {
+    tmdbFull.cursor = null; tmdbFull.done = false; tmdbFull.error = '';
+    metaSet('tmdb_full_done', '0'); metaSet('tmdb_full_cursor', '');
+  }
+  tmdbFull.started = true;
+  metaSet('tmdb_full_started', '1');
+  runTmdbFull().catch(e => { console.error('[tmdb] full failed:', e.message); });
+  return true;
+}
+function stopTmdbFull() { tmdbFull.stopRequested = true; }
+async function runTmdbFull() {
+  if (tmdbFull.running) return;
+  tmdbFull.running = true; tmdbFull.stopRequested = false;
+  tmdbFull.startedAt = new Date().toISOString(); tmdbFull.finishedAt = null;
+  tmdbFull.processed = 0; tmdbFull.matched = 0; tmdbFull.failed = 0; tmdbFull.skipped = 0; tmdbFull.error = '';
+  tmdbFull.total = tmdbEligibleCount();
+  console.log('[tmdb] full scan start: eligible=' + tmdbFull.total);
+  try {
+    while (TMDB_ENABLED && !tmdbFull.stopRequested) {
+      const args = [];
+      let where = 'WHERE type_id_1 IN (1,2,3,4)';
+      if (tmdbFull.cursor) {
+        where += ' AND (first_seen_at < ? OR (first_seen_at = ? AND vod_id < ?))';
+        args.push(tmdbFull.cursor.firstSeen, tmdbFull.cursor.firstSeen, tmdbFull.cursor.vodId);
+      }
+      const rows = db.prepare(`SELECT vod_id, first_seen_at, json FROM items ${where}
+        ORDER BY first_seen_at DESC, vod_id DESC LIMIT 20`).all(...args);
+      if (!rows.length) break;
+      for (const row of rows) {
+        if (!TMDB_ENABLED || tmdbFull.stopRequested) break;
+        const vod = rowToVod(row);
+        tmdbFull.current = clean(vod.vod_name);
+        tmdbFull.processed++;
+        try {
+          if (tmdbMap.has(Number(row.vod_id))) tmdbFull.skipped++;
+          else if (await tmdbMatchVod(vod)) tmdbFull.matched++;
+          else tmdbFull.failed++;
+        } catch (e) {
+          tmdbFull.failed++;
+          tmdbFull.error = e.message;
+          if (e.status === 401) tmdbFull.stopRequested = true;
+          console.error('[tmdb] match failed #' + row.vod_id + ':', e.message);
+        }
+        const cursor = { firstSeen: Number(row.first_seen_at) || 0, vodId: Number(row.vod_id) };
+        tmdbFull.cursor = cursor;
+        metaSet('tmdb_full_cursor', JSON.stringify(cursor));
+        await tmdbSleep(TMDB_DELAY_MS);
+      }
+    }
+    if (!tmdbFull.stopRequested && TMDB_ENABLED) {
+      tmdbFull.done = true;
+      metaSet('tmdb_full_done', '1');
+      console.log('[tmdb] full scan done: processed=' + tmdbFull.processed + ' matched=' + tmdbFull.matched + ' failed=' + tmdbFull.failed);
+    } else {
+      console.log('[tmdb] full scan paused: processed=' + tmdbFull.processed);
+    }
+  } catch (e) {
+    tmdbFull.error = e.message;
+    console.error('[tmdb] full scan error:', e.message);
+  } finally {
+    tmdbFull.running = false; tmdbFull.stopRequested = false; tmdbFull.current = '';
+    tmdbFull.finishedAt = new Date().toISOString();
+  }
+}
+function scheduleTmdbIncremental() {
+  if (!TMDB_ENABLED || !TMDB_KEY) return;
+  clearTimeout(tmdbIncTimer);
+  tmdbIncTimer = setTimeout(() => { runTmdbIncremental().catch(e => console.error('[tmdb] incremental failed:', e.message)); }, 1500);
+  if (tmdbIncTimer.unref) tmdbIncTimer.unref();
+}
+async function runTmdbIncremental() {
+  if (!TMDB_ENABLED || !TMDB_KEY || tmdbInc.running) return;
+  tmdbInc.running = true; tmdbInc.stopRequested = false;
+  tmdbInc.processed = 0; tmdbInc.matched = 0; tmdbInc.failed = 0; tmdbInc.error = '';
+  tmdbInc.lastRunAt = new Date().toISOString();
+  let cursor = tmdbIncCursor();
+  if (!cursor) { cursor = { firstSeen: Date.now(), vodId: 0 }; setTmdbIncCursor(cursor); }
+  console.log('[tmdb] incremental start from ' + cursor.firstSeen);
+  try {
+    while (TMDB_ENABLED && !tmdbInc.stopRequested) {
+      const rows = db.prepare(`SELECT vod_id, first_seen_at, json FROM items
+        WHERE type_id_1 IN (1,2,3,4)
+          AND (first_seen_at > ? OR (first_seen_at = ? AND vod_id > ?))
+        ORDER BY first_seen_at ASC, vod_id ASC LIMIT 50`)
+        .all(cursor.firstSeen, cursor.firstSeen, cursor.vodId);
+      if (!rows.length) break;
+      for (const row of rows) {
+        if (!TMDB_ENABLED || tmdbInc.stopRequested) break;
+        const vod = rowToVod(row);
+        try {
+          if (tmdbMap.has(Number(row.vod_id))) tmdbInc.processed++;
+          else if (await tmdbMatchVod(vod)) { tmdbInc.matched++; tmdbInc.processed++; }
+          else tmdbInc.failed++;
+        } catch (e) {
+          tmdbInc.failed++; tmdbInc.error = e.message;
+          if (e.status === 401) tmdbInc.stopRequested = true;
+          console.error('[tmdb] incremental match failed #' + row.vod_id + ':', e.message);
+        }
+        cursor = { firstSeen: Number(row.first_seen_at) || 0, vodId: Number(row.vod_id) };
+        setTmdbIncCursor(cursor);
+        await tmdbSleep(TMDB_DELAY_MS);
+      }
+    }
+    console.log('[tmdb] incremental done: processed=' + tmdbInc.processed + ' matched=' + tmdbInc.matched + ' failed=' + tmdbInc.failed);
+  } catch (e) {
+    tmdbInc.error = e.message;
+    console.error('[tmdb] incremental error:', e.message);
+  } finally { tmdbInc.running = false; tmdbInc.stopRequested = false; }
+}
+async function setTmdbEnabled(enabled, key) {
+  if (enabled) {
+    if (key) await tmdbSaveKey(key);
+    if (!TMDB_KEY) throw Object.assign(new Error('请先填写 TMDB API Key'), { status: 400 });
+    await tmdbValidateKey(TMDB_KEY);
+    TMDB_ENABLED = true;
+    metaSet('tmdb_enabled', '1');
+    if (!tmdbIncCursor()) setTmdbIncCursor({ firstSeen: Date.now(), vodId: 0 });
+    if (!tmdbFull.started && !tmdbFull.done) startTmdbFull(false);
+    scheduleTmdbIncremental();
+  } else {
+    TMDB_ENABLED = false;
+    metaSet('tmdb_enabled', '0');
+    tmdbFull.stopRequested = true;
+    tmdbInc.stopRequested = true;
+  }
+  return tmdbStatus();
+}
 /* metadata: local DB first, live fallback (library still syncing / unknown id) */
 async function vodById(id) {
   const local = localVod(id);
@@ -430,7 +842,7 @@ async function runSync(reason) {
   } catch (e) {
     console.error('[sync] failed:', e.message, '(checkpoints kept; will resume next round)');
     total.error = e.message; syncState.lastStats = total;
-  } finally { syncState.running = false; }
+  } finally { syncState.running = false; scheduleTmdbIncremental(); }
   return total;
 }
 function syncStatus() {
@@ -573,7 +985,7 @@ function baseItem(vod) {
     Genres: genres.length ? genres : undefined, People: people.length ? people : undefined,
     Studios: clean(vod.vod_area) ? [{ Name: clean(vod.vod_area) }] : undefined,
     ImageTags: imageTags(vod), BackdropImageTags: vod.vod_pic_slide ? [crypto.createHash('md5').update(vod.vod_pic_slide).digest('hex')] : [],
-    ProviderIds: vod.vod_douban_id ? { Douban: String(vod.vod_douban_id) } : {},
+    ProviderIds: Number(vod.vod_douban_id) > 0 ? { Douban: String(vod.vod_douban_id) } : {},
     IsFolder: false, LocationType: 'FileSystem',
   };
 }
@@ -582,13 +994,18 @@ function vodItem(vod, uid) {
   const parentType = Number(vod.type_id_1 || Math.floor(Number(vod.type_id || 0) / 100));
   const id = 'czzy-vod-' + vod.vod_id;
   const count = movie ? undefined : epCount(vod);
-  return {
+  const item = {
     ...baseItem(vod), Id: id, Type: movie ? 'Movie' : 'Series', MediaType: 'Video',
     IsFolder: !movie, ParentId: 'czzy-lib-' + parentType,
     ChildCount: count, RecursiveItemCount: count,
     Status: movie ? undefined : (Number(vod.vod_isend) ? 'Ended' : 'Continuing'),
     UserData: ud(id, uid),
   };
+  if (TMDB_ENABLED) {
+    const mapped = tmdbMap.get(Number(vod.vod_id));
+    if (mapped && mapped.tmdbId) item.ProviderIds = { ...(item.ProviderIds || {}), Tmdb: String(mapped.tmdbId) };
+  }
+  return item;
 }
 function seasonItem(vod, uid) {
   const id = 'czzy-season-' + vod.vod_id;
@@ -935,6 +1352,22 @@ input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
 .toast.ok{border-color:rgba(52,211,153,.35)}
 .toast.err{border-color:rgba(251,113,133,.35)}
 @keyframes pop{from{opacity:0;transform:scale(.97) translateY(6px)}to{opacity:1;transform:none}}
+.tmdb-switch-row{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:14px;padding:12px 13px;border:1px solid var(--hair);border-radius:12px;background:rgba(255,255,255,.015)}
+.tmdb-switch-copy{min-width:0}.tmdb-switch-copy b{display:block;font-size:13px;font-weight:680}.tmdb-switch-copy small{display:block;margin-top:3px;color:var(--dim);font-size:11.5px;line-height:1.45}
+.tmdb-switch{position:relative;display:inline-flex;width:44px;height:25px;flex:none;border-radius:99px;background:var(--panel2);border:1px solid var(--hair2);transition:.18s}
+.tmdb-switch::after{content:"";position:absolute;left:3px;top:3px;width:17px;height:17px;border-radius:50%;background:var(--dim);transition:.18s}
+.tmdb-switch-row input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.tmdb-switch-row input:checked + .tmdb-switch{background:var(--acc-soft2);border-color:rgba(91,140,255,.5)}
+.tmdb-switch-row input:checked + .tmdb-switch::after{left:22px;background:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
+.tmdb-meter{margin-top:15px;padding-top:2px}.tmdb-meter-head{display:flex;justify-content:space-between;gap:10px;color:var(--sub);font-size:11.5px}.tmdb-meter-head b{color:var(--txt);font-variant-numeric:tabular-nums}
+.tmdb-bar{height:6px;margin-top:7px;border-radius:99px;background:var(--panel2);overflow:hidden;border:1px solid var(--hair)}
+.tmdb-bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,var(--acc),var(--violet));transition:width .3s}
+.tmdb-state{display:flex;align-items:center;justify-content:space-between;gap:9px;margin-top:12px;color:var(--dim);font-size:11.5px;min-width:0}
+.tmdb-state span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tmdb-actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}.tmdb-actions .btn,.tmdb-actions .ghost,.tmdb-actions .danger{flex:1;min-width:120px}
+.tmdb-search{display:flex;align-items:flex-end;gap:9px;margin-top:16px;padding-top:14px;border-top:1px solid var(--hair)}
+.tmdb-results{margin-top:10px}.tmdb-result{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 3px;border-bottom:1px solid var(--hair);min-width:0}
+.tmdb-result:last-child{border-bottom:0}.tmdb-result-main{min-width:0}.tmdb-result-name{font-size:13px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tmdb-result-meta{margin-top:3px;color:var(--dim);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tmdb-result-actions{display:flex;gap:6px;flex:none}.tmdb-result-actions .sm{min-width:62px}
 @media(max-width:860px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.page-head h1{font-size:22px}}
 @media(max-width:620px){
   .app{padding:0 12px 34px}.topbar{margin:0 -12px 16px;padding:10px 12px;gap:8px}.brand-title{font-size:13px}.brand-sub{font-size:8px;letter-spacing:1.4px}
@@ -948,6 +1381,9 @@ input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
   .user-row{align-items:flex-start;flex-direction:column;gap:10px}.user-actions{width:100%}.user-actions button{flex:1}
   .foot{padding-top:4px}.login-card{padding:24px;border-radius:20px}
   .modal-card{padding:18px;border-radius:18px}.modal-actions .btn,.modal-actions .ghost,.modal-actions .danger{flex:1}
+  .tmdb-switch-row{padding:11px}.tmdb-actions .btn,.tmdb-actions .ghost,.tmdb-actions .danger{min-width:0;flex:1}
+  .tmdb-search{flex-direction:column;align-items:stretch}.tmdb-search .btn{width:100%}
+  .tmdb-result{align-items:flex-start;flex-direction:column;gap:8px}.tmdb-result-actions{width:100%}.tmdb-result-actions .sm{flex:1}
 }
 @media(max-width:380px){.brand-mark{width:30px;height:30px}.brand-sub{display:none}.stat{padding:12px}.stat-value{font-size:19px}.page-head h1{font-size:21px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
@@ -956,12 +1392,14 @@ input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
 <script>
 var app=document.getElementById('app');
 var state=null;
+var tmdbQuery='', tmdbResults=[], tmdbSearched=false;
 var ICO={
  play:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
  sync:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/></svg>',
  server:'<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg>',
  users:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
  plus:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+  tmdb:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8M12 8v8"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2"/></svg>',
  logout:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M21 19V5a2 2 0 0 0-2-2h-6"/></svg>'
 };
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -991,6 +1429,109 @@ async function doLogin(e){
 }
 function statCard(label,value,foot,id){
   return '<div class="stat"><div class="stat-label">'+label+'</div><div class="stat-value"'+(id?' id="'+id+'"':'')+'>'+value+'</div><div class="stat-foot">'+foot+'</div></div>';
+}
+function tmdbTypeLabel(type){return ({1:'电影',2:'连续剧',3:'综艺',4:'动漫'})[Number(type)]||'';}
+function tmdbCard(t){
+  t=t||{};var full=t.full||{},inc=t.incremental||{};
+  var enabled=!!t.enabled,keySet=!!t.keySet;
+  var eligible=Number(t.eligible||0),matched=Number(t.matched||0);
+  var pct=eligible?Math.min(100,Math.round(matched*100/eligible)):0;
+  var running=!!full.running,done=!!full.done,started=!!full.started;
+  var tag=enabled?(running?'全量匹配中':(keySet?'已开启':'缺少 Key')):'未开启';
+  var tagClass=!enabled?'':(running?'warn':(keySet?'ok':'err'));
+  var fullTotal=Number(full.total||eligible)||0;
+  var fullLabel=running?'全量匹配中':(done?'全量已完成':(started?'全量已暂停':'全量未开始'));
+  var fullDetail=running?('已处理 '+fmt(full.processed||0)+(fullTotal?' / '+fmt(fullTotal):'')):(done?'新入库和旧库都已跑过一遍':(started?'上次中断在全量游标处':'开启后从新入库倒序开始'));
+  var startLabel=running?'匹配中…':(done?'重新全量':(started?'继续全量':'开始全量'));
+  var err=full.error||inc.error||'';
+  return '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.tmdb+'</span><div><h2>TMDB 聚合匹配</h2><p class="card-sub">为电影、连续剧、动漫、综艺写入 TMDB ID，Forward / Rex 才能按作品聚合</p></div></div><span class="tag '+tagClass+'">'+tag+'</span></div>'+
+    '<label class="tmdb-switch-row"><span class="tmdb-switch-copy"><b>开启 TMDB 聚合匹配</b><small>关闭后不再向播放器输出 Tmdb，但已保存的匹配不会删除</small></span><input id="tmdbToggle" type="checkbox" '+(enabled?'checked':'')+' onchange="toggleTmdb(this.checked)"><span class="tmdb-switch"></span></label>'+
+    '<form class="setting-row" onsubmit="saveTmdbKey(event)"><label class="field"><span>TMDB API Key</span><input id="tmdbKey" type="password" autocomplete="off" placeholder="'+(keySet?'已配置，留空不修改':'填写 v3 API Key 或 v4 Read Token')+'"></label><button class="btn" id="tmdbKeyBtn" type="submit">保存 Key</button></form>'+
+    '<p class="hint">Key 只保存在本机 SQLite，面板不会回显。第一次开启会自动跑一遍全量；之后只补新增条目。全量按新入库倒序，随时可停，不影响增量。</p>'+
+    '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已匹配 <b>'+fmt(matched)+'</b> / '+fmt(eligible)+' 条</span><span>'+pct+'%</span></div><div class="tmdb-bar"><i style="width:'+pct+'%"></i></div></div>'+
+    '<div class="tmdb-state"><span>'+fullLabel+' · '+fullDetail+'</span><span>'+(running&&full.current?'正在：'+esc(full.current):'')+'</span></div>'+
+    '<div class="tmdb-actions"><button class="btn" type="button" onclick="startTmdbFull()" '+(running||!enabled?'disabled':'')+'>'+startLabel+'</button><button class="ghost" type="button" onclick="stopTmdbFull()" '+(running?'':'disabled')+'>停止全量</button><button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
+    (err?'<p class="form-msg err">'+esc(err)+'</p>':'')+
+    '<form class="tmdb-search" onsubmit="searchTmdb(event)"><label class="field"><span>搜索本地库并单独匹配</span><input id="tmdbSearch" value="'+esc(tmdbQuery)+'" placeholder="输入电影 / 剧集名称" autocomplete="off"></label><button class="btn" type="submit" id="tmdbSearchBtn">搜索</button></form>'+
+    '<div class="tmdb-results" id="tmdbResults"></div>'+
+    '<p class="hint">自动匹配会按标题相似度、年份和季数校验；匹配不到就留空，不会硬配。需要修正时点「指定 ID」直接填 TMDB 数字 ID。</p></section>';
+}
+function renderTmdbResults(items){
+  var box=document.getElementById('tmdbResults');if(!box)return;
+  items=items||[];
+  if(!items.length){box.innerHTML='<div class="empty">'+(tmdbSearched?'没有搜到，换个关键词试试':'搜索后会在这里显示结果')+'</div>';return;}
+  var enabled=!!(state&&state.tmdb&&state.tmdb.enabled);
+  box.innerHTML=items.map(function(it){
+    var cur=it.current;
+    var curText=cur?('TMDB '+esc(cur.tmdbId)+' · '+(cur.source==='manual'?'手动':'自动')):'未匹配';
+    return '<div class="tmdb-result"><div class="tmdb-result-main"><div class="tmdb-result-name">'+esc(it.name)+'</div><div class="tmdb-result-meta">'+esc(it.typeName||tmdbTypeLabel(it.type))+' · '+esc(it.year||'—')+' · '+curText+'</div></div><div class="tmdb-result-actions"><button class="ghost sm js-tmdb-auto" type="button" data-id="'+esc(it.vodId)+'" data-name="'+esc(it.name)+'" '+(enabled?'':'disabled')+'>自动匹配</button><button class="ghost sm js-tmdb-manual" type="button" data-id="'+esc(it.vodId)+'" data-name="'+esc(it.name)+'" '+(enabled?'':'disabled')+'>'+(cur?'改 ID':'指定 ID')+'</button>'+(cur?'<button class="danger sm js-tmdb-clear" type="button" data-id="'+esc(it.vodId)+'" data-name="'+esc(it.name)+'">清除</button>':'')+'</div></div>';
+  }).join('');
+  document.querySelectorAll('.js-tmdb-auto').forEach(function(btn){btn.addEventListener('click',function(){autoTmdb(btn.dataset.id,btn.dataset.name,btn);});});
+  document.querySelectorAll('.js-tmdb-manual').forEach(function(btn){btn.addEventListener('click',function(){manualTmdb(btn.dataset.id,btn.dataset.name);});});
+  document.querySelectorAll('.js-tmdb-clear').forEach(function(btn){btn.addEventListener('click',function(){clearTmdb(btn.dataset.id,btn.dataset.name);});});
+}
+function updateTmdbResult(vodId,match){
+  for(var i=0;i<tmdbResults.length;i++)if(Number(tmdbResults[i].vodId)===Number(vodId)){
+    if(match)tmdbResults[i].current={tmdbId:String(match.tmdbId),mediaType:match.mediaType,season:match.season,source:match.source||'auto',title:match.title||''};
+    else tmdbResults[i].current=null;
+    break;
+  }
+}
+async function saveTmdbKey(e){
+  e.preventDefault();
+  var input=document.getElementById('tmdbKey'),btn=document.getElementById('tmdbKeyBtn');
+  var key=input?input.value.trim():'';
+  if(!key){toast('请先填写 TMDB API Key','err');if(input)input.focus();return;}
+  btn.disabled=true;btn.textContent='验证中…';
+  try{await api('/panel/api/tmdb/config',{method:'POST',body:JSON.stringify({apiKey:key})});await main();toast('TMDB API Key 已保存','ok');}
+  catch(ex){toast(ex.message,'err');btn.disabled=false;btn.textContent='保存 Key';}
+}
+async function toggleTmdb(checked){
+  var input=document.getElementById('tmdbKey');
+  var key=input?input.value.trim():'';
+  try{var body={enabled:!!checked};if(checked&&key)body.apiKey=key;await api('/panel/api/tmdb/config',{method:'POST',body:JSON.stringify(body)});await main();toast(checked?'TMDB 聚合匹配已开启':'TMDB 聚合匹配已关闭',checked?'ok':'');}
+  catch(ex){toast(ex.message,'err');await main();}
+}
+async function startTmdbFull(){
+  var full=(state&&state.tmdb&&state.tmdb.full)||{};
+  try{await api('/panel/api/tmdb/full/start',{method:'POST',body:JSON.stringify({reset:!!full.done})});await main();toast(full.done?'已重新开始全量匹配':'全量匹配已启动','ok');}
+  catch(ex){toast(ex.message,'err');}
+}
+async function stopTmdbFull(){
+  try{await api('/panel/api/tmdb/full/stop',{method:'POST'});toast('已请求停止全量，当前条目处理完就停','ok');await main();}
+  catch(ex){toast(ex.message,'err');}
+}
+async function searchTmdb(e){
+  e.preventDefault();
+  var input=document.getElementById('tmdbSearch'),btn=document.getElementById('tmdbSearchBtn');
+  var q=input?input.value.trim():'';
+  tmdbQuery=q;
+  if(!q){tmdbResults=[];tmdbSearched=false;renderTmdbResults(tmdbResults);return;}
+  btn.disabled=true;btn.textContent='搜索中…';
+  try{var d=await api('/panel/api/tmdb/search?q='+encodeURIComponent(q));tmdbResults=d.items||[];tmdbSearched=true;renderTmdbResults(tmdbResults);}
+  catch(ex){toast(ex.message,'err');if(input)input.focus();}
+  finally{btn.disabled=false;btn.textContent='搜索';}
+}
+async function autoTmdb(vodId,name,btn){
+  if(btn){btn.disabled=true;btn.textContent='匹配中…';}
+  try{
+    var d=await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId)})});
+    updateTmdbResult(vodId,d.match);await main();toast('「'+(name||'')+'」已匹配 TMDB '+d.match.tmdbId,'ok');
+  }catch(ex){toast(ex.message,'err');if(btn){btn.disabled=false;btn.textContent='自动匹配';}}
+}
+async function manualTmdb(vodId,name){
+  var id=await openModal({title:'指定 TMDB ID',desc:'为「'+(name||'')+'」填写 TMDB 数字 ID。会自动判断电影或剧集；填错可重新修改。',input:true,inputType:'text',label:'TMDB ID',placeholder:'例如 12345',emptyMsg:'TMDB ID 不能为空',okText:'匹配'});
+  if(id===null)return;
+  try{
+    var d=await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId),tmdbId:String(id).trim()})});
+    updateTmdbResult(vodId,d.match);await main();toast('已指定 TMDB '+d.match.tmdbId,'ok');
+  }catch(ex){toast(ex.message,'err');}
+}
+async function clearTmdb(vodId,name){
+  var ok=await openModal({title:'清除 TMDB 匹配',desc:'清除「'+(name||'')+'」的 TMDB ID 后，它不会再参与 Forward / Rex 聚合。',okText:'清除',danger:true});
+  if(!ok)return;
+  try{await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId),clear:true})});updateTmdbResult(vodId,null);await main();toast('已清除 TMDB 匹配','ok');}
+  catch(ex){toast(ex.message,'err');}
 }
 async function main(){
   var st;
@@ -1022,6 +1563,7 @@ async function main(){
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.server+'</span><div><h2>服务器设置</h2><p class="card-sub">修改客户端显示的服务器名称</p></div></div><span class="tag">Emby</span></div>'+
   '<form class="setting-row" onsubmit="saveServerName(event)"><label class="field"><span>Emby 服务器名称</span><input id="serverNameInput" maxlength="64" value="'+esc(st.serverName||'')+'" placeholder="例如：我的影库" autocomplete="off"></label><button class="btn" id="saveNameBtn" type="submit">保存名称</button></form>'+
   '<p class="form-msg" id="nameMsg"></p><p class="hint">会显示在 Rex、SenPlayer、Infuse 的服务器列表里。连接地址 <code>http://本机IP:'+esc(st.port)+'</code>，保存后立即生效，不需要重启。</p></section>'+
+  tmdbCard(st.tmdb)+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.users+'</span><div><h2>Emby 账号</h2><p class="card-sub">播放器登录用，可创建多个</p></div></div><span class="tag">'+(st.users||[]).length+' 个</span></div>'+
   (users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有 Emby 账号，在下面创建一个</div>')+'</section>'+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.plus+'</span><div><h2>新建账号</h2><p class="card-sub">创建后即可在播放器登录</p></div></div></div>'+
@@ -1030,6 +1572,7 @@ async function main(){
   '<div class="modal-mask" id="modalMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><h3 id="modalTitle"></h3><p id="modalDesc"></p><label class="field" id="modalField" hidden><span id="modalLabel">新密码</span><input id="modalInput" type="password" autocomplete="new-password" placeholder="至少 6 位"></label><p class="form-msg err" id="modalErr"></p><div class="modal-actions"><button class="ghost" id="modalCancel" type="button">取消</button><button class="btn" id="modalOk" type="button">确认</button></div></div></div>'+
   '<div class="toast" id="toast"></div>';
   bindUserActions();
+  if(tmdbSearched)renderTmdbResults(tmdbResults);
 }
 function bindUserActions(){
   document.querySelectorAll('.js-reset').forEach(function(btn){btn.addEventListener('click',function(){resetPw(btn.dataset.id,btn.dataset.name);});});
@@ -1055,7 +1598,7 @@ function openModal(opts){
     err.textContent='';
     ok.textContent=opts.okText||'确认';
     ok.className=opts.danger?'danger':'btn';
-    if(opts.input){field.hidden=false;input.value='';input.placeholder=opts.placeholder||'';input.minLength=opts.minLength||0;}
+    if(opts.input){field.hidden=false;input.value='';input.placeholder=opts.placeholder||'';input.minLength=opts.minLength||0;input.type=opts.inputType||'password';input.autocomplete=opts.inputType==='text'?'off':'new-password';}
     else field.hidden=true;
     mask.hidden=false;
     document.getElementById('modalCancel').onclick=function(){closeModal(null);};
@@ -1063,7 +1606,7 @@ function openModal(opts){
     ok.onclick=function(){
       if(opts.input){
         var v=input.value;
-        if(!v){err.textContent='密码不能为空';input.focus();return;}
+        if(!v){err.textContent=opts.emptyMsg||'内容不能为空';input.focus();return;}
         if(opts.minLength&&v.length<opts.minLength){err.textContent='密码至少 '+opts.minLength+' 位';input.focus();return;}
         closeModal(v);
       }else closeModal(true);
@@ -1094,7 +1637,7 @@ async function delUser(id,name){
   catch(ex){toast(ex.message,'err');}
 }
 async function resetPw(id,name){
-  var pw=await openModal({title:'修改密码',desc:'为「'+name+'」设置新的播放器登录密码。',input:true,label:'新密码',placeholder:'至少 6 位',okText:'保存',minLength:6});
+  var pw=await openModal({title:'修改密码',desc:'为「'+name+'」设置新的播放器登录密码。',input:true,label:'新密码',placeholder:'至少 6 位',emptyMsg:'新密码不能为空',okText:'保存',minLength:6});
   if(pw===null)return;
   try{await api('/panel/api/users/'+encodeURIComponent(id)+'/password',{method:'POST',body:JSON.stringify({password:pw})});toast('密码已修改，该账号需重新登录播放器','ok');}
   catch(ex){toast(ex.message,'err');}
@@ -1149,6 +1692,7 @@ async function handlePanel(req, res, path, method) {
   }
   if (path === '/panel/api/status')
     return send(res, 200, { port: PORT, serverName: SERVER_NAME, sync: syncStatus(),
+      tmdb: tmdbStatus(),
       users: listUsers().map(u => ({ id: u.id, username: u.username, created_at: u.created_at })) });
   if (path === '/panel/api/server-name' && method === 'POST') {
     if (!db) return send(res, 503, { ErrorMessage: '数据库不可用，无法保存服务器名称' });
@@ -1176,6 +1720,56 @@ async function handlePanel(req, res, path, method) {
   }
   if (path === '/panel/api/sync' && method === 'POST') {
     runSync('panel'); return send(res, 202, { started: true });
+  }
+  if (path === '/panel/api/tmdb/config' && method === 'POST') {
+    if (!db) return send(res, 503, { ErrorMessage: '数据库不可用，无法保存 TMDB 设置' });
+    const body = await readBody(req);
+    if (body.apiKey !== undefined && String(body.apiKey).trim() && body.enabled !== false) await tmdbSaveKey(body.apiKey);
+    if (body.enabled !== undefined) return send(res, 200, await setTmdbEnabled(!!body.enabled));
+    return send(res, 200, tmdbStatus());
+  }
+  if (path === '/panel/api/tmdb/full/start' && method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const started = startTmdbFull(!!body.reset);
+      return send(res, started ? 202 : 409, { started, ...tmdbStatus() });
+    } catch (e) { return send(res, e.status || 400, { ErrorMessage: e.message }); }
+  }
+  if (path === '/panel/api/tmdb/full/stop' && method === 'POST') {
+    stopTmdbFull();
+    return send(res, 200, { ok: true, ...tmdbStatus() });
+  }
+  if (path === '/panel/api/tmdb/search' && method === 'GET') {
+    if (!db) return send(res, 503, { ErrorMessage: '数据库不可用' });
+    const q = clean(new URL(req.url, 'http://localhost').searchParams.get('q') || '');
+    if (!q) return send(res, 400, { ErrorMessage: '请输入要搜索的剧名' });
+    const like = '%' + q.replace(/[\\%_]/g, ch => '\\' + ch) + '%';
+    const rows = db.prepare(`SELECT vod_id, name, year, type_id_1, first_seen_at FROM items
+      WHERE type_id_1 IN (1,2,3,4) AND name LIKE ? ESCAPE '\\'
+      ORDER BY first_seen_at DESC LIMIT 24`).all(like);
+    return send(res, 200, { items: rows.map(r => {
+      const cur = tmdbMap.get(Number(r.vod_id));
+      return { vodId: Number(r.vod_id), name: clean(r.name), year: Number(r.year) || 0,
+        type: Number(r.type_id_1), typeName: LIBRARIES.find(l => l.type === Number(r.type_id_1))?.name || '',
+        current: cur ? { tmdbId: String(cur.tmdbId), mediaType: cur.mediaType, season: cur.season,
+          source: cur.source, title: cur.title } : null };
+    }) });
+  }
+  if (path === '/panel/api/tmdb/match' && method === 'POST') {
+    const body = await readBody(req);
+    const vodId = Number(body.vodId);
+    const vod = vodId ? localVod(vodId) : null;
+    if (!vod) return send(res, 404, { ErrorMessage: '本地库里找不到这条作品' });
+    if (body.clear) {
+      if (db) db.prepare('DELETE FROM tmdb_matches WHERE vod_id=?').run(vodId);
+      tmdbMap.delete(vodId);
+      return send(res, 200, { ok: true, cleared: true });
+    }
+    try {
+      const match = await tmdbMatchVod(vod, { manualId: body.tmdbId, manualType: body.mediaType, force: true });
+      if (!match) return send(res, 404, { ErrorMessage: '没有匹配到可靠的 TMDB 条目，可手动填写 ID' });
+      return send(res, 200, { ok: true, match });
+    } catch (e) { return send(res, e.status || 502, { ErrorMessage: e.message }); }
   }
   return send(res, 404, { ErrorMessage: 'Not found: ' + path });
 }

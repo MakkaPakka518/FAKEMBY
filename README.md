@@ -65,6 +65,8 @@ PANEL_PASSWORD=你的面板密码 node server.js
 | `SYNC_FULL_INTERVAL_HOURS` | `0` | 定期全量对账（清理源站已删条目），0=关，如 `168`=每周 |
 | `DETAIL_CACHE_MIN` | `60` | 剧集/详情（播放线路）缓存分钟数；PlaybackInfo 始终现取 |
 | `SYNC_ONLY_TYPES` | 空 | 只同步指定大类 type（逗号分隔），测试/减负用 |
+| `TMDB_BASE` | `https://api.themoviedb.org/3` | TMDB API 地址；一般不用改，调试/代理时用 |
+| `TMDB_DELAY_MS` | `320` | TMDB 全量匹配每条间隔（毫秒），默认约 3 条/秒 |
 
 公网部署建议套一层反向代理（Caddy/Nginx）开 HTTPS，并设强面板密码；
 播放直链是 czzy CDN 的 m3u8，流量不走你的 VPS（只有接口和海报代理走）。
@@ -97,6 +99,22 @@ PANEL_PASSWORD=你的面板密码 node server.js
 - 媒体库会出现：电影 / 连续剧 / 动漫 / 综艺 / 短剧 / 体育
 - 分类筛选走 Genres（动作片/国产剧/日韩动漫…共 37 个子分类）；搜索走本地库
 
+## TMDB 聚合匹配
+
+面板「TMDB 聚合匹配」卡片用于给本地库补 TMDB ID，让 Forward / Rex 这类按
+TMDB 作品聚合的播放器能把本服务的内容并进同一部电影/剧集，而不是只显示成一个
+独立 Emby 服务器。
+
+- 先填 TMDB API Key（v3 API Key 或 v4 Read Token 都行），再打开开关。
+- 第一次开启会从**新入库倒序**跑全量，覆盖电影/连续剧/动漫/综艺；面板可随时
+  「停止全量」，当前条目处理完就停，不阻塞之后新入库条目的增量匹配。
+- 全量完成后，每次同步结束只补 `first_seen_at` 之后的新条目；全量游标和增量
+  游标分开保存在 SQLite，重启不丢，停止全量不会清掉增量进度。
+- 面板搜索框可以搜本地库任意电影/剧集，单独「自动匹配」或「指定 ID / 改 ID」；
+  自动匹配按标题相似度、年份和季数校验，匹配不到不会硬配。
+- 开启后 Emby 的 Movie / Series 会多出 `ProviderIds.Tmdb`；关闭开关只停止输出
+  和后续匹配，已保存的映射不会删除。
+
 ## 映射设计
 
 - 媒体库 = czzy 大类（type 1/2/4/3/5/8），CollectionType 电影=movies、其余=tvshows
@@ -108,6 +126,8 @@ PANEL_PASSWORD=你的面板密码 node server.js
   （share 链接已映射为 /play/.../index.m3u8）；`/Videos/{id}/stream` 302 到直链
 - 海报走 `/Items/{id}/Images/Primary` 代理（带 Referer），1 天缓存头
 - 收藏/已看/进度上报（Sessions/Playing、PlayedItems、FavoriteItems）存本地库
+- 开启 TMDB 聚合匹配后，Movie / Series 额外输出 `ProviderIds.Tmdb`；Season /
+  Episode 不重复带同一个 Tmdb ID
 
 ## 接口覆盖
 
