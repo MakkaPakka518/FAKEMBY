@@ -1,0 +1,9 @@
+{
+  "name": "fakemby",
+  "version": "2.0.0",
+  "description": "Emby-compatible fake server backed by czzy, with admin panel, multi-user accounts and incremental sync to a local SQLite library",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=22.5" },
+  "license": "MIT"
+}
