@@ -31,9 +31,12 @@ const HOST = process.env.HOST || '0.0.0.0';
 const PANEL_PASSWORD = process.env.PANEL_PASSWORD || '';
 const SEED_USERNAME = process.env.EMBY_USERNAME || '';
 const SEED_PASSWORD = process.env.EMBY_PASSWORD || '';
-const SERVER_NAME = process.env.SERVER_NAME || 'czzy';
+/* 面板里可改显示名；SERVER_ID / SECRET 仍用启动时的基准名，
+   避免改个名字就把已有客户端的服务器 ID 和登录 token 全换掉。 */
+const BASE_SERVER_NAME = process.env.SERVER_NAME || 'czzy';
+let SERVER_NAME = BASE_SERVER_NAME;
 const CZZY_API = (process.env.CZZY_API || 'https://api.changzhang.tv/api.php/provide/vod/').replace(/\?$/, '');
-const SECRET = process.env.TOKEN_SECRET || ('fakemby:' + PANEL_PASSWORD + ':' + SERVER_NAME);
+const SECRET = process.env.TOKEN_SECRET || ('fakemby:' + PANEL_PASSWORD + ':' + BASE_SERVER_NAME);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const SYNC_INTERVAL_MIN = Math.max(1, Number(process.env.SYNC_INTERVAL_MIN || 30));
 const SYNC_CONCURRENCY = Math.min(16, Math.max(1, Number(process.env.SYNC_CONCURRENCY || 4)));
@@ -42,7 +45,7 @@ const SYNC_MAX_PAGES = Math.max(1, Number(process.env.SYNC_MAX_PAGES || 50)); //
 const SYNC_FULL_INTERVAL_HOURS = Math.max(0, Number(process.env.SYNC_FULL_INTERVAL_HOURS || 0)); // 0 = never re-full (deletions not reconciled)
 const DETAIL_CACHE_MIN = Math.max(0, Number(process.env.DETAIL_CACHE_MIN || 60));
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
-const SERVER_ID = crypto.createHash('md5').update('fakemby:' + SERVER_NAME).digest('hex');
+const SERVER_ID = crypto.createHash('md5').update('fakemby:' + BASE_SERVER_NAME).digest('hex');
 
 /* czzy top-level categories (from ac=list class, verified 2026-12-13) */
 const LIBRARIES = [
@@ -101,11 +104,13 @@ try {
 }
 const metaGet = k => { if (!db) return null; const r = db.prepare('SELECT value FROM meta WHERE key=?').get(k); return r ? r.value : null; };
 const metaSet = (k, v) => { if (db) db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)); };
+if (db) { const savedServerName = metaGet('server_name'); if (savedServerName) SERVER_NAME = savedServerName; }
 const libComplete = type => !!db && metaGet('full_done_' + type) === '1';
 /* COUNT(*) on 12 万条 items 仍会扫一遍索引；首页会并发打很多
    Items 请求，逐个 count 会把本来已经变小的 I/O 又叠起来。
    查询计数按 SQL+参数缓存，同步写入新数据后统一失效。 */
 const countCache = new Map();
+const libraryCoverCache = new Map();
 function localCount(clause, args = []) {
   const key = clause + JSON.stringify(args);
   if (countCache.has(key)) return countCache.get(key);
@@ -183,6 +188,21 @@ function localVod(id) {
   if (!db) return null;
   const row = db.prepare('SELECT json, first_seen_at FROM items WHERE vod_id=?').get(Number(id));
   return row ? rowToVod(row) : null;
+}
+/* Library 封面：取该库最新、且确实有海报的条目，作为 Emby 文件夹封面。 */
+function libraryCover(type) {
+  if (!db) return {};
+  if (libraryCoverCache.has(type)) return libraryCoverCache.get(type);
+  const rows = db.prepare('SELECT json FROM items WHERE type_id_1=? ORDER BY vod_time DESC LIMIT 60').all(type);
+  let cover = {};
+  for (const row of rows) {
+    try {
+      const vod = JSON.parse(row.json);
+      if (vod.vod_pic) { cover = { pic: vod.vod_pic, slide: vod.vod_pic_slide || '' }; break; }
+    } catch {}
+  }
+  libraryCoverCache.set(type, cover);
+  return cover;
 }
 
 /* ---------------- czzy source ---------------- */
@@ -328,6 +348,7 @@ function upsertPage(list, firstSeenMode) {
     }
     db.exec('COMMIT');
     countCache.clear();
+    libraryCoverCache.clear();
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return stats;
 }
@@ -430,7 +451,7 @@ function syncStatus() {
 }
 
 /* local queries */
-function queryLocal({ libType, genreType, search, year, types, start, limit }) {
+function queryLocal({ libType, genreType, search, year, types, filters = [], uid, start, limit }) {
   const where = [], args = [];
   if (libType) { where.push('type_id_1=?'); args.push(libType); }
   if (genreType) { where.push('type_id=?'); args.push(genreType); }
@@ -439,6 +460,32 @@ function queryLocal({ libType, genreType, search, year, types, start, limit }) {
   if (year) { where.push('year=?'); args.push(Number(year)); }
   if (types && types.length === 1 && types[0] === 'Movie') where.push('type_id_1=1');
   if (types && types.length === 1 && types[0] === 'Series') where.push('type_id_1<>1');
+  /* Emby 的 Filters 之前被完全忽略，导致“我的收藏”直接返回全库。
+     先按当前用户的 userdata 建 vod_id 集合，再把过滤条件下推到 SQL。 */
+  const wanted = new Set(filters || []);
+  let include = null;
+  const addInclude = (set) => {
+    if (!include) include = new Set(set);
+    else for (const id of [...include]) if (!set.has(id)) include.delete(id);
+  };
+  if (wanted.has('IsFavorite')) addInclude(userFlagVodIds(uid, 'IsFavorite'));
+  if (wanted.has('IsPlayed')) addInclude(userFlagVodIds(uid, 'Played'));
+  if (wanted.has('IsResumable')) addInclude(userFlagVodIds(uid, 'IsResumable'));
+  if (wanted.has('IsPlayed') && wanted.has('IsUnplayed')) return { list: [], total: 0 };
+  if (include && include.size === 0) return { list: [], total: 0 };
+  if (include) {
+    const ids = [...include];
+    where.push('vod_id IN (' + ids.map(() => '?').join(',') + ')');
+    args.push(...ids);
+  }
+  if (wanted.has('IsUnplayed')) {
+    const played = userFlagVodIds(uid, 'Played');
+    if (played.size) {
+      const ids = [...played];
+      where.push('vod_id NOT IN (' + ids.map(() => '?').join(',') + ')');
+      args.push(...ids);
+    }
+  }
   const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
   const total = localCount(clause, args);
   const rows = db.prepare(`SELECT json, first_seen_at FROM items ${clause}
@@ -476,6 +523,24 @@ if (db) for (const r of db.prepare('SELECT user_id, item_id, json FROM userdata'
 function saveUserData(uid, id) {
   if (db) db.prepare('INSERT INTO userdata(user_id,item_id,json) VALUES(?,?,?) ON CONFLICT(user_id,item_id) DO UPDATE SET json=excluded.json')
     .run(uid, id, JSON.stringify(userData.get(uid + '|' + id) || {}));
+}
+function userFlagVodIds(uid, flag) {
+  const out = new Set();
+  if (!uid) return out;
+  const prefix = uid + '|';
+  for (const [key, d] of userData) {
+    if (!key.startsWith(prefix) || !d) continue;
+    const hit = flag === 'IsResumable'
+      ? Number(d.PlaybackPositionTicks || 0) > 0
+      : !!d[flag];
+    if (!hit) continue;
+    const id = key.slice(prefix.length);
+    let m = /^czzy-vod-(\d+)$/.exec(id);
+    if (m) { out.add(Number(m[1])); continue; }
+    m = /^czzy-ep-(\d+)-\d+$/.exec(id);
+    if (m) out.add(Number(m[1]));
+  }
+  return out;
 }
 function ud(id, uid) {
   const d = userData.get((uid || 'legacy') + '|' + id) || {};
@@ -543,8 +608,13 @@ function episodeItem(vod, ep, uid) {
     MediaSources: sources, MediaStreams: sources[0] ? sources[0].MediaStreams : undefined };
 }
 function libraryItem(lib, uid) {
+  const cover = libraryCover(lib.type);
+  const primary = cover.pic ? crypto.createHash('md5').update(cover.pic).digest('hex') : undefined;
+  const backdrop = cover.slide ? crypto.createHash('md5').update(cover.slide).digest('hex') : undefined;
   return { Name: lib.name, ServerId: SERVER_ID, Id: 'czzy-lib-' + lib.type, Type: 'CollectionFolder',
-    CollectionType: lib.collection, IsFolder: true, ImageTags: {}, BackdropImageTags: [],
+    CollectionType: lib.collection, IsFolder: true,
+    ImageTags: primary ? { Primary: primary } : {},
+    BackdropImageTags: backdrop ? [backdrop] : [],
     ChildCount: db ? libCount(lib.type) : undefined,
     UserData: ud('czzy-lib-' + lib.type, uid) };
 }
@@ -655,6 +725,7 @@ async function handleItems(url, uid) {
   const parentId = q.get('ParentId') || '';
   const types = (q.get('IncludeItemTypes') || '').split(',').filter(Boolean);
   const search = q.get('SearchTerm') || '';
+  const filters = (q.get('Filters') || '').split(',').map(s => s.trim()).filter(Boolean);
   const genreIds = (q.get('GenreIds') || '').split(',').filter(Boolean);
   const ids = (q.get('Ids') || '').split(',').filter(Boolean);
   const year = q.get('Years') ? q.get('Years').split(',')[0] : '';
@@ -687,7 +758,7 @@ async function handleItems(url, uid) {
   const genreType = genreMatch ? Number(genreMatch[1]) : null;
   const localReady = localReadyFor({ libType, genreType });
   if (localReady) {
-    const { list, total } = queryLocal({ libType, genreType, search, year, types, start, limit });
+    const { list, total } = queryLocal({ libType, genreType, search, year, types, filters, uid, start, limit });
     return queryResult(list.map(v => vodItem(v, uid)), total, start);
   }
   let fields;
@@ -722,48 +793,336 @@ async function itemById(id, uid) {
 
 /* ---------------- admin panel (ip:port/ or /panel) ---------------- */
 const PANEL_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>FAKEMBY 面板</title>
-<style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:760px;margin:0 auto;padding:20px}
-h1{font-size:22px}h2{font-size:17px;margin-top:28px}.card{background:#1c1c1e;border:1px solid #333;border-radius:10px;padding:16px;margin:12px 0}
-input{background:#000;border:1px solid #444;color:#eee;border-radius:6px;padding:9px;margin:4px 4px 4px 0}
-button{background:#52b54b;border:0;color:#fff;border-radius:6px;padding:9px 16px;cursor:pointer}
-button.del{background:#c0392b}button.ghost{background:#333}table{width:100%;border-collapse:collapse}
-td,th{border-bottom:1px solid #333;padding:7px;text-align:left}.err{color:#e74c3c}.muted{color:#999;font-size:13px}</style></head>
-<body><h1>FAKEMBY 管理面板</h1><div id="app">加载中…</div>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#08090d"><title>FAKEMBY · 管理面板</title>
+<style>
+:root{
+  --bg:#08090d; --panel:#11131a; --panel2:#181b24; --elev:#1e222d;
+  --hair:rgba(255,255,255,.07); --hair2:rgba(255,255,255,.12);
+  --txt:#f3f5f9; --sub:#9aa0b0; --dim:#636a7c;
+  --acc:#5b8cff; --acc-deep:#3f6fe0; --acc-soft:rgba(91,140,255,.13); --acc-soft2:rgba(91,140,255,.22);
+  --ok:#34d399; --ok-soft:rgba(52,211,153,.13);
+  --warn:#fbbf24; --warn-soft:rgba(251,191,36,.13);
+  --err:#fb7185; --err-soft:rgba(251,113,133,.13);
+  --violet:#a78bfa; --violet-soft:rgba(167,139,250,.16);
+  --r-lg:18px; --r:14px; --r-sm:10px;
+  --sh:0 1px 2px rgba(0,0,0,.35),0 10px 28px -14px rgba(0,0,0,.6);
+  --sh-lg:0 2px 6px rgba(0,0,0,.4),0 24px 60px -18px rgba(0,0,0,.7);
+}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{min-height:100%;background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5}
+body{min-height:100vh;min-height:100dvh;overflow-x:hidden}
+body::before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:radial-gradient(1000px 360px at 50% -10%,var(--acc-soft),transparent 68%),radial-gradient(700px 320px at 105% 0%,rgba(167,139,250,.08),transparent 72%)}
+body::after{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;opacity:.32;
+  background-image:linear-gradient(var(--hair) 1px,transparent 1px),linear-gradient(90deg,var(--hair) 1px,transparent 1px);
+  background-size:42px 42px;mask-image:linear-gradient(180deg,rgba(0,0,0,.65),transparent 68%)}
+button,input{font:inherit}button{cursor:pointer;color:inherit}svg{display:block}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:var(--sub)}
+.app{position:relative;z-index:1;max-width:1120px;margin:0 auto;padding:0 18px 44px}
+.boot{min-height:70vh;display:flex;align-items:center;justify-content:center;gap:10px;color:var(--dim);font-size:13px}
+.spinner{width:15px;height:15px;border:2px solid var(--hair2);border-top-color:var(--acc);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes fade{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 3px var(--acc-soft)}50%{box-shadow:0 0 0 5px rgba(91,140,255,.06)}}
+.topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:10px;margin:0 -18px 20px;padding:12px 18px;
+  background:rgba(8,9,13,.78);border-bottom:1px solid var(--hair);backdrop-filter:saturate(150%) blur(16px)}
+.brand{display:flex;align-items:center;gap:9px;min-width:0}
+.brand-mark{width:34px;height:34px;flex:none;border-radius:11px;display:grid;place-items:center;color:var(--acc);
+  background:linear-gradient(145deg,var(--acc-soft2),var(--panel2));border:1px solid rgba(91,140,255,.24);box-shadow:0 8px 24px -16px var(--acc)}
+.brand-mark svg{width:17px;height:17px;fill:currentColor;stroke:none}
+.brand-copy{display:flex;flex-direction:column;min-width:0;line-height:1.1}
+.brand-title{font-size:14px;font-weight:750;letter-spacing:.5px;white-space:nowrap}
+.brand-sub{font-size:9px;font-weight:600;letter-spacing:1.7px;color:var(--dim);margin-top:3px;white-space:nowrap}
+.spacer{flex:1;min-width:0}
+.conn{display:inline-flex;align-items:center;gap:6px;padding:5px 9px;border:1px solid var(--hair);border-radius:999px;background:var(--panel2);color:var(--sub);font-size:11px;white-space:nowrap}
+.conn i{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+.conn.warn i{background:var(--warn);box-shadow:0 0 0 3px var(--warn-soft);animation:pulse 1.5s infinite}
+.icon-btn{width:34px;height:34px;flex:none;display:grid;place-items:center;border:1px solid var(--hair);border-radius:10px;background:var(--panel2);color:var(--sub);transition:.15s}
+.icon-btn:hover{border-color:var(--acc);color:var(--acc);background:var(--acc-soft)}
+.icon-btn svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.content{animation:fade .28s cubic-bezier(.2,.7,.2,1)}
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin:0 2px 18px;padding-left:12px;border-left:3px solid var(--acc)}
+.page-head h1{font-size:23px;font-weight:750;letter-spacing:-.35px;line-height:1.25}
+.page-head p{color:var(--sub);font-size:12.5px;margin-top:4px}
+.page-head .ghost{flex:none;margin-top:2px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.stat{position:relative;overflow:hidden;background:linear-gradient(145deg,rgba(255,255,255,.025),transparent 58%),var(--panel);border:1px solid var(--hair);border-radius:var(--r);padding:14px 15px;box-shadow:var(--sh)}
+.stat::after{content:"";position:absolute;right:-18px;top:-24px;width:82px;height:82px;border-radius:50%;background:var(--acc-soft);filter:blur(2px);pointer-events:none}
+.stat-label{font-size:11px;color:var(--dim);font-weight:600;letter-spacing:.3px}
+.stat-value{position:relative;z-index:1;margin-top:5px;font-size:21px;line-height:1.15;font-weight:750;letter-spacing:-.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat-foot{margin-top:5px;color:var(--dim);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card{background:linear-gradient(145deg,rgba(255,255,255,.018),transparent 52%),var(--panel);border:1px solid var(--hair);border-radius:var(--r-lg);padding:16px;margin-bottom:12px;box-shadow:var(--sh)}
+.card:hover{border-color:var(--hair2)}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
+.card-title{display:flex;align-items:center;gap:10px;min-width:0}
+.card-ico{width:34px;height:34px;flex:none;display:grid;place-items:center;border-radius:10px;background:var(--acc-soft);border:1px solid rgba(91,140,255,.2);color:var(--acc)}
+.card-ico svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.card-title h2{font-size:14.5px;font-weight:680;letter-spacing:-.1px;line-height:1.3}
+.card-sub{margin-top:3px;color:var(--dim);font-size:11.5px;line-height:1.4;overflow-wrap:anywhere}
+.tag{display:inline-flex;align-items:center;gap:4px;flex:none;padding:3px 9px;border-radius:7px;background:var(--acc-soft);color:var(--acc);font-size:11px;font-weight:650;white-space:nowrap}
+.tag.ok{background:var(--ok-soft);color:var(--ok)}
+.tag.warn{background:var(--warn-soft);color:var(--warn)}
+.tag.err{background:var(--err-soft);color:var(--err)}
+.lib-list{margin-top:14px;border-top:1px solid var(--hair)}
+.lib-row{display:grid;grid-template-columns:1.15fr .65fr .95fr 1.15fr;gap:10px;align-items:center;padding:11px 3px;border-bottom:1px solid var(--hair);min-width:0;font-size:12.5px}
+.lib-row:last-child{border-bottom:0}
+.lib-head{color:var(--dim);font-size:10.5px;font-weight:650;letter-spacing:.5px;padding-top:7px;padding-bottom:7px}
+.lib-name{font-weight:650;color:var(--txt);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lib-count{color:var(--sub);font-variant-numeric:tabular-nums;text-align:right}
+.lib-state{justify-self:start}
+.lib-watermark{color:var(--dim);font-size:11.5px;text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.setting-row{display:flex;align-items:flex-end;gap:10px;margin-top:14px}
+.field{display:flex;flex-direction:column;gap:6px;min-width:0;flex:1}
+.field>span{font-size:11.5px;font-weight:650;color:var(--sub);letter-spacing:.2px}
+input{width:100%;min-width:0;height:42px;padding:0 12px;border:1px solid var(--hair2);border-radius:var(--r-sm);background:var(--panel2);color:var(--txt);outline:none;transition:border .15s,box-shadow .15s}
+input::placeholder{color:var(--dim)}
+input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
+.btn,.ghost,.danger{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:42px;padding:0 16px;border-radius:var(--r-sm);border:1px solid transparent;font-size:13px;font-weight:650;white-space:nowrap;transition:transform .12s,filter .15s,border-color .15s,background .15s;text-decoration:none}
+.btn{background:linear-gradient(180deg,var(--acc),var(--acc-deep));color:#fff;box-shadow:0 10px 24px -14px var(--acc)}
+.btn:hover{filter:brightness(1.08)}
+.btn:active,.ghost:active,.danger:active{transform:scale(.98)}
+.btn:disabled,.ghost:disabled,.danger:disabled{opacity:.45;cursor:not-allowed;filter:none;transform:none}
+.ghost{background:var(--panel2);border-color:var(--hair2);color:var(--sub)}
+.ghost:hover{border-color:var(--acc);color:var(--acc);background:var(--acc-soft)}
+.ghost svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.danger{background:var(--err-soft);border-color:rgba(251,113,133,.16);color:var(--err)}
+.danger:hover{background:rgba(251,113,133,.2)}
+.sm{min-height:32px;padding:0 10px;font-size:11.5px;border-radius:8px}
+.form-msg{min-height:18px;margin-top:8px;color:var(--dim);font-size:12px;overflow-wrap:anywhere}
+.form-msg.err{color:var(--err)}
+.form-msg.ok{color:var(--ok)}
+.hint{margin-top:10px;color:var(--dim);font-size:11.5px;line-height:1.6;overflow-wrap:anywhere}
+.hint code{color:var(--sub)}
+.user-list{margin-top:14px;border-top:1px solid var(--hair)}
+.user-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 3px;border-bottom:1px solid var(--hair)}
+.user-row:last-child{border-bottom:0}
+.user-main{display:flex;align-items:center;gap:10px;min-width:0}
+.avatar{width:34px;height:34px;flex:none;display:grid;place-items:center;border-radius:10px;background:var(--violet-soft);border:1px solid rgba(167,139,250,.18);color:var(--violet);font-size:13px;font-weight:750}
+.user-copy{min-width:0}
+.user-name{font-size:13px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.user-meta{margin-top:2px;color:var(--dim);font-size:11px;overflow-wrap:anywhere}
+.user-actions{display:flex;align-items:center;gap:7px;flex:none}
+.empty{padding:22px 10px;border:1px dashed var(--hair2);border-radius:12px;color:var(--dim);text-align:center;font-size:12.5px;margin-top:14px;background:rgba(255,255,255,.01)}
+.form-grid{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end;margin-top:14px}
+.foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 2px 0;color:var(--dim);font-size:11.5px}
+.link-btn{border:0;background:transparent;color:var(--sub);font-size:11.5px;padding:4px}
+.link-btn:hover{color:var(--acc)}
+.login-wrap{min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:26px 16px}
+.login-card{width:min(100%,420px);position:relative;overflow:hidden;background:linear-gradient(145deg,rgba(255,255,255,.035),transparent 58%),var(--panel);border:1px solid var(--hair2);border-radius:24px;padding:28px;box-shadow:var(--sh-lg);animation:fade .3s cubic-bezier(.2,.7,.2,1)}
+.login-card::before{content:"";position:absolute;right:-76px;top:-90px;width:210px;height:210px;border-radius:50%;background:var(--acc-soft);filter:blur(6px);pointer-events:none}
+.login-brand{display:flex;align-items:center;gap:10px;position:relative;z-index:1}
+.login-brand .brand-mark{width:40px;height:40px;border-radius:13px}
+.login-brand .brand-mark svg{width:19px;height:19px}
+.login-card h1{position:relative;z-index:1;font-size:24px;font-weight:760;letter-spacing:-.5px;margin-top:24px}
+.login-desc{position:relative;z-index:1;margin-top:6px;color:var(--sub);font-size:12.5px;line-height:1.6}
+.login-form{position:relative;z-index:1;margin-top:22px}
+.login-btn{width:100%;margin-top:11px;min-height:44px}
+.login-foot{position:relative;z-index:1;margin-top:22px;color:var(--dim);font-size:11px;text-align:center;letter-spacing:.3px}
+.err{color:var(--err);font-size:12px;min-height:18px;margin-top:8px;overflow-wrap:anywhere}
+.modal-mask{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:20px;background:rgba(3,5,10,.74);backdrop-filter:blur(8px);animation:fade .18s ease}
+.modal-mask[hidden]{display:none}
+.modal-card{width:min(100%,400px);background:linear-gradient(145deg,rgba(255,255,255,.03),transparent 58%),var(--panel2);border:1px solid var(--hair2);border-radius:20px;padding:20px;box-shadow:0 32px 90px rgba(0,0,0,.55);animation:pop .2s cubic-bezier(.2,.7,.2,1)}
+.modal-card h3{font-size:16px;font-weight:720;letter-spacing:-.2px}
+.modal-card p{margin-top:7px;color:var(--sub);font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
+.modal-card .field{margin-top:16px}.modal-card .field[hidden]{display:none}
+.modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:18px}
+.modal-actions .btn,.modal-actions .ghost,.modal-actions .danger{min-height:38px}
+.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(10px);z-index:110;padding:10px 16px;border-radius:10px;background:var(--panel2);border:1px solid var(--hair2);color:var(--txt);font-size:12.5px;box-shadow:var(--sh-lg);opacity:0;pointer-events:none;transition:.2s}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast.ok{border-color:rgba(52,211,153,.35)}
+.toast.err{border-color:rgba(251,113,133,.35)}
+@keyframes pop{from{opacity:0;transform:scale(.97) translateY(6px)}to{opacity:1;transform:none}}
+@media(max-width:860px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.page-head h1{font-size:22px}}
+@media(max-width:620px){
+  .app{padding:0 12px 34px}.topbar{margin:0 -12px 16px;padding:10px 12px;gap:8px}.brand-title{font-size:13px}.brand-sub{font-size:8px;letter-spacing:1.4px}
+  .conn{padding:5px 8px;font-size:10px}.icon-btn{width:32px;height:32px}
+  .page-head{flex-direction:column;gap:10px;margin-bottom:14px}.page-head .ghost{width:100%}
+  .card{padding:14px;border-radius:16px}.card-sub{font-size:11px}
+  .lib-head{display:none}.lib-row{grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;padding:12px 2px}
+  .lib-name{grid-column:1;grid-row:1}.lib-count{grid-column:2;grid-row:1;text-align:right;font-size:12px}.lib-state{grid-column:1;grid-row:2}.lib-watermark{grid-column:2;grid-row:2;text-align:right;font-size:10.5px}
+  .setting-row{flex-direction:column;align-items:stretch}.setting-row .btn{width:100%}
+  .form-grid{grid-template-columns:1fr}.form-grid .btn{width:100%}
+  .user-row{align-items:flex-start;flex-direction:column;gap:10px}.user-actions{width:100%}.user-actions button{flex:1}
+  .foot{padding-top:4px}.login-card{padding:24px;border-radius:20px}
+  .modal-card{padding:18px;border-radius:18px}.modal-actions .btn,.modal-actions .ghost,.modal-actions .danger{flex:1}
+}
+@media(max-width:380px){.brand-mark{width:30px;height:30px}.brand-sub{display:none}.stat{padding:12px}.stat-value{font-size:19px}.page-head h1{font-size:21px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head>
+<body><div class="app" id="app"><div class="boot"><span class="spinner"></span>加载中…</div></div>
 <script>
-const app=document.getElementById('app');
-async function api(path,opts){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts});
-  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.ErrorMessage||('HTTP '+r.status));return d;}
-function loginView(msg){app.innerHTML='<div class="card"><p>输入面板管理密码（部署时设置的，不是 Emby 账号密码）</p>'+
- '<input id="pw" type="password" placeholder="面板管理密码" onkeydown="if(event.key===\\'Enter\\')doLogin()">'+
- '<button onclick="doLogin()">登录</button><p class="err">'+(msg||'')+'</p></div>';}
-async function doLogin(){try{await api('/panel/api/login',{method:'POST',body:JSON.stringify({password:document.getElementById('pw').value})});main();}
- catch(e){loginView(e.message);}}
-async function main(){let st;try{st=await api('/panel/api/status');}catch(e){return loginView();}
- const libs=Object.entries(st.sync.libraries).map(([n,l])=>'<tr><td>'+n+'</td><td>'+l.count+'</td><td>'+
-  (l.fullSyncDone?'已全量':'同步中 '+l.nextPage+'/'+(l.pagecount||'?'))+'</td><td>'+(l.watermark||'-')+'</td></tr>').join('');
- const users=st.users.map(u=>'<tr><td>'+u.username+'</td><td class="muted">'+new Date(u.created_at).toLocaleString()+'</td>'+
-  '<td><button class="ghost" onclick="resetPw(\\''+u.id+'\\')">改密码</button> '+
-  '<button class="del" onclick="delUser(\\''+u.id+'\\',\\''+u.username+'\\')">删除</button></td></tr>').join('')||
-  '<tr><td colspan="3" class="muted">还没有 Emby 账号，先在下面创建一个，播放器才能登录</td></tr>';
- app.innerHTML='<div class="card"><b>同步状态</b><p class="muted">本地库 '+st.sync.totalItems+' 条 · 上次同步 '+
-  (st.sync.lastSyncAt||'未完成')+' · 每 '+st.sync.intervalMin+' 分钟增量'+(st.sync.running?' · 同步进行中':'')+'</p>'+
-  '<table><tr><th>媒体库</th><th>条数</th><th>状态</th><th>水位线</th></tr>'+libs+'</table>'+
-  '<p><button class="ghost" onclick="runSync()">立即同步</button></p></div>'+
-  '<h2>Emby 账号（播放器登录用，可多个）</h2><div class="card"><table><tr><th>用户名</th><th>创建</th><th>操作</th></tr>'+users+'</table></div>'+
-  '<div class="card"><b>新建账号</b><br><input id="nu" placeholder="用户名"><input id="np" type="text" placeholder="密码">'+
-  '<button onclick="addUser()">创建</button><p class="err" id="uerr"></p>'+
-  '<p class="muted">播放器添加服务器：http://本机IP:'+st.port+'，用这里创建的账号密码登录。</p></div>'+
-  '<p><button class="ghost" onclick="logout()">退出面板</button></p>';}
-async function addUser(){try{await api('/panel/api/users',{method:'POST',body:JSON.stringify(
- {username:document.getElementById('nu').value,password:document.getElementById('np').value})});main();}
- catch(e){document.getElementById('uerr').textContent=e.message;}}
-async function delUser(id,name){if(!confirm('删除账号 '+name+'？'))return;
- await api('/panel/api/users/'+id,{method:'DELETE'});main();}
-async function resetPw(id){const pw=prompt('输入新密码');if(!pw)return;
- await api('/panel/api/users/'+id+'/password',{method:'POST',body:JSON.stringify({password:pw})});alert('已修改，该账号需重新登录播放器');}
-async function runSync(){await api('/panel/api/sync',{method:'POST'});setTimeout(main,1500);}
-async function logout(){await api('/panel/api/logout',{method:'POST'});loginView();}
+var app=document.getElementById('app');
+var state=null;
+var ICO={
+ play:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
+ sync:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/></svg>',
+ server:'<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg>',
+ users:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+ plus:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+ logout:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M21 19V5a2 2 0 0 0-2-2h-6"/></svg>'
+};
+function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function fmt(n){return Number(n||0).toLocaleString('zh-CN');}
+function when(v){if(!v)return '未完成';var d=new Date(v);return isNaN(d.getTime())?String(v):d.toLocaleString('zh-CN');}
+async function api(path,opts){
+  opts=opts||{};
+  var r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'},credentials:'same-origin'},opts));
+  var d={};try{d=await r.json();}catch(e){}
+  if(!r.ok)throw new Error(d.ErrorMessage||('HTTP '+r.status));
+  return d;
+}
+function loginView(msg){
+  app.innerHTML='<div class="login-wrap"><div class="login-card">'+
+    '<div class="login-brand"><span class="brand-mark">'+ICO.play+'</span><span class="brand-copy"><span class="brand-title">FAKEMBY</span><span class="brand-sub">EMBY GATEWAY</span></span></div>'+
+    '<h1>管理面板</h1><p class="login-desc">输入部署时设置的面板管理密码。它不是 Emby 播放账号密码。</p>'+
+    '<form class="login-form" onsubmit="doLogin(event)"><label class="field"><span>面板管理密码</span><input id="pw" type="password" autocomplete="current-password" placeholder="输入管理密码" required autofocus></label>'+
+    '<button class="btn login-btn" id="loginBtn" type="submit">进入面板</button></form>'+
+    '<p class="err" id="loginErr">'+esc(msg||'')+'</p><p class="login-foot">本地媒体库 · 多账号 · 同步管理</p></div></div>';
+}
+async function doLogin(e){
+  if(e)e.preventDefault();
+  var pw=document.getElementById('pw');var btn=document.getElementById('loginBtn');
+  btn.disabled=true;btn.textContent='验证中…';
+  try{await api('/panel/api/login',{method:'POST',body:JSON.stringify({password:pw.value})});await main();}
+  catch(ex){loginView(ex.message||'登录失败');}
+}
+function statCard(label,value,foot,id){
+  return '<div class="stat"><div class="stat-label">'+label+'</div><div class="stat-value"'+(id?' id="'+id+'"':'')+'>'+value+'</div><div class="stat-foot">'+foot+'</div></div>';
+}
+async function main(){
+  var st;
+  try{st=await api('/panel/api/status');}catch(e){return loginView(e.message==='请先登录面板'?'':(e.message||''));}
+  state=st;
+  var libs=Object.entries(st.sync.libraries||{});
+  var running=!!st.sync.running;
+  var total=fmt(st.sync.totalItems);
+  var last=esc(when(st.sync.lastSyncAt));
+  var libRows=libs.map(function(pair){
+    var name=pair[0],l=pair[1]||{},done=!!l.fullSyncDone;
+    var stateHtml=done?'<span class="tag ok">已全量</span>':'<span class="tag warn">同步中 '+(l.nextPage||1)+'/'+(l.pagecount||'?')+'</span>';
+    return '<div class="lib-row"><span class="lib-name">'+esc(name)+'</span><span class="lib-count">'+fmt(l.count)+'</span><span class="lib-state">'+stateHtml+'</span><span class="lib-watermark" title="'+esc(l.watermark||'')+'">'+esc(l.watermark||'—')+'</span></div>';
+  }).join('');
+  var users=(st.users||[]).map(function(u){
+    var initial=(u.username||'?').slice(0,1).toUpperCase();
+    return '<div class="user-row"><div class="user-main"><span class="avatar">'+esc(initial)+'</span><div class="user-copy"><div class="user-name">'+esc(u.username)+'</div><div class="user-meta">创建于 '+esc(when(u.created_at))+'</div></div></div><div class="user-actions"><button class="ghost sm js-reset" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">改密码</button><button class="danger sm js-del" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">删除</button></div></div>';
+  }).join('');
+  var statCards=
+    statCard('本地条目',total,'已入库元数据','')+
+    statCard('媒体库',libs.length+' 个','电影 / 剧集 / 动漫 / 综艺','')+
+    statCard('同步间隔',fmt(st.sync.intervalMin)+' 分钟',running?'正在同步':'自动增量','')+
+    statCard('服务器',esc(st.serverName||'czzy'),'Emby 显示名','statServer');
+  app.innerHTML='<header class="topbar"><div class="brand"><span class="brand-mark">'+ICO.play+'</span><span class="brand-copy"><span class="brand-title">FAKEMBY</span><span class="brand-sub">EMBY GATEWAY</span></span></div><span class="spacer"></span><span class="conn'+(running?' warn':'')+'"><i></i>'+(running?'同步中':'运行中')+'</span><button class="icon-btn" type="button" onclick="logout()" aria-label="退出面板" title="退出面板">'+ICO.logout+'</button></header>'+
+  '<main class="content"><div class="page-head"><div><h1>管理面板</h1><p>同步、账号与播放器设置</p></div><button class="ghost js-sync" type="button" onclick="runSync()">'+ICO.sync+' 立即同步</button></div>'+
+  '<section class="stats">'+statCards+'</section>'+
+  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>同步状态</h2><p class="card-sub">本地库 '+total+' 条 · 上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量</p></div></div><span class="tag '+(running?'warn':'ok')+'">'+(running?'同步进行中':'已就绪')+'</span></div>'+
+  '<div class="lib-list"><div class="lib-row lib-head"><span>媒体库</span><span>条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg"></p></section>'+
+  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.server+'</span><div><h2>服务器设置</h2><p class="card-sub">修改客户端显示的服务器名称</p></div></div><span class="tag">Emby</span></div>'+
+  '<form class="setting-row" onsubmit="saveServerName(event)"><label class="field"><span>Emby 服务器名称</span><input id="serverNameInput" maxlength="64" value="'+esc(st.serverName||'')+'" placeholder="例如：我的影库" autocomplete="off"></label><button class="btn" id="saveNameBtn" type="submit">保存名称</button></form>'+
+  '<p class="form-msg" id="nameMsg"></p><p class="hint">会显示在 Rex、SenPlayer、Infuse 的服务器列表里。连接地址 <code>http://本机IP:'+esc(st.port)+'</code>，保存后立即生效，不需要重启。</p></section>'+
+  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.users+'</span><div><h2>Emby 账号</h2><p class="card-sub">播放器登录用，可创建多个</p></div></div><span class="tag">'+(st.users||[]).length+' 个</span></div>'+
+  (users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有 Emby 账号，在下面创建一个</div>')+'</section>'+
+  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.plus+'</span><div><h2>新建账号</h2><p class="card-sub">创建后即可在播放器登录</p></div></div></div>'+
+  '<form class="form-grid" onsubmit="addUser(event)"><label class="field"><span>用户名</span><input id="nu" autocomplete="username" placeholder="例如：family" required></label><label class="field"><span>密码</span><input id="np" type="password" autocomplete="new-password" placeholder="至少 6 位" minlength="6" required></label><button class="btn" id="addUserBtn" type="submit">创建账号</button></form><p class="form-msg err" id="uerr"></p></section>'+
+  '<footer class="foot"><span>FAKEMBY · 本地媒体库</span><button class="link-btn" type="button" onclick="logout()">退出面板</button></footer></main>'+
+  '<div class="modal-mask" id="modalMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><h3 id="modalTitle"></h3><p id="modalDesc"></p><label class="field" id="modalField" hidden><span id="modalLabel">新密码</span><input id="modalInput" type="password" autocomplete="new-password" placeholder="至少 6 位"></label><p class="form-msg err" id="modalErr"></p><div class="modal-actions"><button class="ghost" id="modalCancel" type="button">取消</button><button class="btn" id="modalOk" type="button">确认</button></div></div></div>'+
+  '<div class="toast" id="toast"></div>';
+  bindUserActions();
+}
+function bindUserActions(){
+  document.querySelectorAll('.js-reset').forEach(function(btn){btn.addEventListener('click',function(){resetPw(btn.dataset.id,btn.dataset.name);});});
+  document.querySelectorAll('.js-del').forEach(function(btn){btn.addEventListener('click',function(){delUser(btn.dataset.id,btn.dataset.name);});});
+}
+var modalResolve=null;
+function toast(msg,type){
+  var el=document.getElementById('toast');if(!el)return;
+  el.textContent=msg;el.className='toast show '+(type||'');
+  clearTimeout(toast._t);toast._t=setTimeout(function(){el.className='toast '+(type||'');},2200);
+}
+function openModal(opts){
+  return new Promise(function(resolve){
+    modalResolve=resolve;
+    var mask=document.getElementById('modalMask');
+    var field=document.getElementById('modalField');
+    var input=document.getElementById('modalInput');
+    var err=document.getElementById('modalErr');
+    var ok=document.getElementById('modalOk');
+    document.getElementById('modalTitle').textContent=opts.title||'';
+    document.getElementById('modalDesc').textContent=opts.desc||'';
+    document.getElementById('modalLabel').textContent=opts.label||'新密码';
+    err.textContent='';
+    ok.textContent=opts.okText||'确认';
+    ok.className=opts.danger?'danger':'btn';
+    if(opts.input){field.hidden=false;input.value='';input.placeholder=opts.placeholder||'';input.minLength=opts.minLength||0;}
+    else field.hidden=true;
+    mask.hidden=false;
+    document.getElementById('modalCancel').onclick=function(){closeModal(null);};
+    mask.onclick=function(e){if(e.target===mask)closeModal(null);};
+    ok.onclick=function(){
+      if(opts.input){
+        var v=input.value;
+        if(!v){err.textContent='密码不能为空';input.focus();return;}
+        if(opts.minLength&&v.length<opts.minLength){err.textContent='密码至少 '+opts.minLength+' 位';input.focus();return;}
+        closeModal(v);
+      }else closeModal(true);
+    };
+    if(opts.input)setTimeout(function(){input.focus();},30);
+  });
+}
+function closeModal(value){
+  var mask=document.getElementById('modalMask');if(mask)mask.hidden=true;
+  var r=modalResolve;modalResolve=null;if(r)r(value);
+}
+async function addUser(e){
+  e.preventDefault();
+  var username=document.getElementById('nu').value.trim();
+  var password=document.getElementById('np').value;
+  var btn=document.getElementById('addUserBtn');
+  var err=document.getElementById('uerr');
+  err.textContent='';
+  if(!username||!password){err.textContent='用户名和密码不能为空';return;}
+  btn.disabled=true;btn.textContent='创建中…';
+  try{await api('/panel/api/users',{method:'POST',body:JSON.stringify({username:username,password:password})});await main();}
+  catch(ex){err.textContent=ex.message;btn.disabled=false;btn.textContent='创建账号';}
+}
+async function delUser(id,name){
+  var ok=await openModal({title:'删除账号',desc:'删除「'+name+'」后，该账号将无法再登录播放器。',okText:'删除',danger:true});
+  if(!ok)return;
+  try{await api('/panel/api/users/'+encodeURIComponent(id),{method:'DELETE'});toast('账号已删除','ok');await main();}
+  catch(ex){toast(ex.message,'err');}
+}
+async function resetPw(id,name){
+  var pw=await openModal({title:'修改密码',desc:'为「'+name+'」设置新的播放器登录密码。',input:true,label:'新密码',placeholder:'至少 6 位',okText:'保存',minLength:6});
+  if(pw===null)return;
+  try{await api('/panel/api/users/'+encodeURIComponent(id)+'/password',{method:'POST',body:JSON.stringify({password:pw})});toast('密码已修改，该账号需重新登录播放器','ok');}
+  catch(ex){toast(ex.message,'err');}
+}
+async function runSync(){
+  var btn=document.querySelector('.js-sync');
+  var msg=document.getElementById('syncMsg');
+  if(btn){btn.disabled=true;btn.innerHTML=ICO.sync+' 同步中…';}
+  if(msg)msg.textContent='';
+  try{await api('/panel/api/sync',{method:'POST'});setTimeout(main,1200);}
+  catch(ex){if(msg)msg.textContent=ex.message;if(btn){btn.disabled=false;btn.innerHTML=ICO.sync+' 立即同步';}}
+}
+async function saveServerName(e){
+  e.preventDefault();
+  var input=document.getElementById('serverNameInput');
+  var btn=document.getElementById('saveNameBtn');
+  var msg=document.getElementById('nameMsg');
+  var name=input.value.trim();
+  msg.className='form-msg';msg.textContent='';
+  if(!name){msg.textContent='服务器名称不能为空';msg.classList.add('err');input.focus();return;}
+  btn.disabled=true;btn.textContent='保存中…';
+  try{
+    var d=await api('/panel/api/server-name',{method:'POST',body:JSON.stringify({serverName:name})});
+    if(state)state.serverName=d.serverName;
+    var stat=document.getElementById('statServer');if(stat)stat.textContent=d.serverName;
+    input.value=d.serverName;msg.textContent='已保存，客户端重新连接后可见';msg.classList.add('ok');
+  }catch(ex){msg.textContent=ex.message;msg.classList.add('err');}
+  finally{btn.disabled=false;btn.textContent='保存名称';}
+}
+async function logout(){try{await api('/panel/api/logout',{method:'POST'});}catch(e){}loginView();}
 main();
 </script></body></html>`;
 async function handlePanel(req, res, path, method) {
@@ -789,6 +1148,16 @@ async function handlePanel(req, res, path, method) {
   if (path === '/panel/api/status')
     return send(res, 200, { port: PORT, serverName: SERVER_NAME, sync: syncStatus(),
       users: listUsers().map(u => ({ id: u.id, username: u.username, created_at: u.created_at })) });
+  if (path === '/panel/api/server-name' && method === 'POST') {
+    if (!db) return send(res, 503, { ErrorMessage: '数据库不可用，无法保存服务器名称' });
+    const body = await readBody(req);
+    const name = Array.from(String(body.serverName || '').trim().replace(/[\u0000-\u001f\u007f]/g, ' '))
+      .slice(0, 64).join('').trim();
+    if (!name) return send(res, 400, { ErrorMessage: '服务器名称不能为空' });
+    metaSet('server_name', name);
+    SERVER_NAME = name;
+    return send(res, 200, { ok: true, serverName: SERVER_NAME });
+  }
   if (path === '/panel/api/users' && method === 'POST') {
     const body = await readBody(req);
     const u = createUser(body.username, body.password);
@@ -903,10 +1272,17 @@ const server = http.createServer(async (req, res) => {
     }
     if ((m = /^\/Items\/([^/]+)\/Similar$/.exec(path))) return send(res, 200, queryResult([], 0, 0));
     if ((m = /^\/Items\/([^/]+)\/Images(?:\/([^/]+))?(?:\/\d+)?$/.exec(path))) {
-      const vodId = /^czzy-(?:vod|season|ep)-(\d+)/.exec(m[1]);
-      if (!vodId) return send(res, 404, null);
-      const vod = await vodById(vodId[1]); // local metadata carries the poster URL
-      const img = (m[2] === 'Backdrop' && vod.vod_pic_slide) ? vod.vod_pic_slide : vod.vod_pic;
+      let img;
+      const libId = /^czzy-lib-(\d+)$/.exec(m[1]);
+      if (libId) {
+        const cover = libraryCover(Number(libId[1]));
+        img = m[2] === 'Backdrop' && cover.slide ? cover.slide : cover.pic;
+      } else {
+        const vodId = /^czzy-(?:vod|season|ep)-(\d+)/.exec(m[1]);
+        if (!vodId) return send(res, 404, null);
+        const vod = await vodById(vodId[1]); // local metadata carries the poster URL
+        img = (m[2] === 'Backdrop' && vod.vod_pic_slide) ? vod.vod_pic_slide : vod.vod_pic;
+      }
       if (!img) return send(res, 404, null);
       const upstream = await fetch(img.startsWith('//') ? 'https:' + img : img,
         { headers: { 'User-Agent': UA, Referer: 'https://changzhang.tv/' }, signal: AbortSignal.timeout(15000) });
