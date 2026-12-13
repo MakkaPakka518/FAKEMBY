@@ -1052,6 +1052,29 @@ async function resumeEntries(uid, start, limit) {
   return { items: items.slice(Math.max(0, start), Math.max(0, start) + Math.max(1, limit)), total: merged.length };
 }
 
+/* 观看历史：Emby 的“已看”列表会带 IncludeItemTypes=Movie,Episode +
+   Filters=IsPlayed + SortBy=DatePlayed。按 userdata 里的播放/标记时间倒序，
+   电影和单集都还原成条目（剧集级历史由单集历史自然体现）。 */
+async function historyItems(uid, wantEpisodes, wantMovies, start, limit) {
+  const prefix = (uid || 'legacy') + '|';
+  const picked = [];
+  for (const [key, d] of userData) {
+    if (!key.startsWith(prefix) || !d || !d.Played) continue;
+    const id = key.slice(prefix.length);
+    if (wantEpisodes && /^czzy-ep-\d+-\d+$/.test(id)) picked.push({ id, at: Number(d.LastPlayedAt || Date.parse(d.LastPlayedDate || '') || 0) });
+    else if (wantMovies && /^czzy-vod-\d+$/.test(id)) {
+      const vod = db ? localVod(id.slice('czzy-vod-'.length)) : null;
+      if (vod && isMovie(vod)) picked.push({ id, at: Number(d.LastPlayedAt || Date.parse(d.LastPlayedDate || '') || 0) });
+    }
+  }
+  picked.sort((a, b) => b.at - a.at);
+  const items = [];
+  for (const e of picked.slice(0, Math.max(0, start) + Math.max(1, limit))) {
+    try { items.push(await itemById(e.id, uid)); } catch {}
+  }
+  return { items: items.slice(Math.max(0, start), Math.max(0, start) + Math.max(1, limit)), total: picked.length };
+}
+
 async function nextUpItems(uid, limit) {
   const prefix = (uid || 'legacy') + '|';
   const byVod = new Map();
@@ -1289,6 +1312,12 @@ async function handleItems(url, uid) {
   }
   /* local DB whenever it holds rows for the scope (even mid-sync);
      live czzy fallback only for scopes with nothing synced yet */
+  const wantHistory = filters.includes('IsPlayed') && !search && !parentId &&
+    (types.includes('Episode') || types.includes('Movie'));
+  if (wantHistory) {
+    const { items, total } = await historyItems(uid, types.includes('Episode'), types.includes('Movie'), start, limit);
+    return queryResult(items, total, start);
+  }
   const libType = libMatch ? Number(libMatch[1]) : null;
   const genreType = genreMatch ? Number(genreMatch[1]) : null;
   const localReady = localReadyFor({ libType, genreType });
