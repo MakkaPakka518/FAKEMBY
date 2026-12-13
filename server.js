@@ -102,7 +102,19 @@ try {
 const metaGet = k => { if (!db) return null; const r = db.prepare('SELECT value FROM meta WHERE key=?').get(k); return r ? r.value : null; };
 const metaSet = (k, v) => { if (db) db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)); };
 const libComplete = type => !!db && metaGet('full_done_' + type) === '1';
-const libCount = type => db ? Number(db.prepare('SELECT COUNT(*) c FROM items WHERE type_id_1=?').get(type).c) : 0;
+/* COUNT(*) on 12 万条 items 仍会扫一遍索引；首页会并发打很多
+   Items 请求，逐个 count 会把本来已经变小的 I/O 又叠起来。
+   查询计数按 SQL+参数缓存，同步写入新数据后统一失效。 */
+const countCache = new Map();
+function localCount(clause, args = []) {
+  const key = clause + JSON.stringify(args);
+  if (countCache.has(key)) return countCache.get(key);
+  const n = Number(db.prepare(`SELECT COUNT(*) c FROM items ${clause}`).get(...args).c);
+  if (countCache.size > 500) countCache.clear();
+  countCache.set(key, n);
+  return n;
+}
+const libCount = type => db ? localCount('WHERE type_id_1=?', [type]) : 0;
 
 /* ---------------- Emby users (multi-user, managed in panel) ---------------- */
 const memUsers = new Map(); // fallback when sqlite unavailable
@@ -315,6 +327,7 @@ function upsertPage(list, firstSeenMode) {
       } else stats.unchanged++;
     }
     db.exec('COMMIT');
+    countCache.clear();
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return stats;
 }
@@ -427,7 +440,7 @@ function queryLocal({ libType, genreType, search, year, types, start, limit }) {
   if (types && types.length === 1 && types[0] === 'Movie') where.push('type_id_1=1');
   if (types && types.length === 1 && types[0] === 'Series') where.push('type_id_1<>1');
   const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
-  const total = Number(db.prepare(`SELECT COUNT(*) c FROM items ${clause}`).get(...args).c);
+  const total = localCount(clause, args);
   const rows = db.prepare(`SELECT json, first_seen_at FROM items ${clause}
     ORDER BY vod_time DESC, vod_id DESC LIMIT ? OFFSET ?`).all(...args, limit, start);
   return { list: rows.map(rowToVod), total };
@@ -439,8 +452,8 @@ function latestLocal(libType, limit) {
   return rows.map(rowToVod);
 }
 const allLibsComplete = () => !!db && SYNC_LIBS.every(l => libComplete(l.type));
-const totalCount = () => db ? Number(db.prepare('SELECT COUNT(*) c FROM items').get().c) : 0;
-const genreCount = type => db ? Number(db.prepare('SELECT COUNT(*) c FROM items WHERE type_id=?').get(type).c) : 0;
+const totalCount = () => db ? localCount('') : 0;
+const genreCount = type => db ? localCount('WHERE type_id=?', [type]) : 0;
 /* Serve from the local DB as soon as it holds rows for the scope, even
    while the first full sync is still running: partial local data beats
    live source queries, which under sync load took tens of seconds and
