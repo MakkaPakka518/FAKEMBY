@@ -538,6 +538,8 @@ function userFlagVodIds(uid, flag) {
     let m = /^czzy-vod-(\d+)$/.exec(id);
     if (m) { out.add(Number(m[1])); continue; }
     m = /^czzy-ep-(\d+)-\d+$/.exec(id);
+    if (m) { out.add(Number(m[1])); continue; }
+    m = /^czzy-season-(\d+)$/.exec(id);
     if (m) out.add(Number(m[1]));
   }
   return out;
@@ -1088,7 +1090,7 @@ async function addUser(e){
 async function delUser(id,name){
   var ok=await openModal({title:'删除账号',desc:'删除「'+name+'」后，该账号将无法再登录播放器。',okText:'删除',danger:true});
   if(!ok)return;
-  try{await api('/panel/api/users/'+encodeURIComponent(id),{method:'DELETE'});toast('账号已删除','ok');await main();}
+  try{await api('/panel/api/users/'+encodeURIComponent(id),{method:'DELETE'});await main();toast('账号已删除','ok');}
   catch(ex){toast(ex.message,'err');}
 }
 async function resetPw(id,name){
