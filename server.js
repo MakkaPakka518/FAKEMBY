@@ -1006,6 +1006,7 @@ function recordPlayReport(uid, body, kind) {
     d.Played = false;
   }
   userData.set(key, d); saveUserData(uid, id);
+  console.log('[play]', kind, id, pos + (runtime ? '/' + runtime : ''));
   const ep = /^czzy-ep-(\d+)-\d+$/.exec(id);
   if (ep) {
     const seriesId = 'czzy-vod-' + ep[1];
