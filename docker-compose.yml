@@ -1,0 +1,20 @@
+services:
+  fakemby:
+    build: .
+    container_name: fakemby
+    restart: unless-stopped
+    ports:
+      - "8096:8096"   # 左边改成你想开放的端口
+    environment:
+      PORT: "8096"
+      PANEL_PASSWORD: "change-me-panel-password"  # 面板管理密码，务必改；Emby 账号在面板里创建
+      SERVER_NAME: "czzy"
+      # CZZY_API: "https://api.changzhang.tv/api.php/provide/vod/"
+      # SYNC_INTERVAL_MIN: "30"      # 增量同步间隔（分钟）
+      # SYNC_CONCURRENCY: "4"        # 首次全量同步并发页数
+      # SYNC_OVERLAP_MIN: "60"       # 增量重叠窗口（分钟）
+      # SYNC_FULL_INTERVAL_HOURS: "0" # 定期全量对账（清删除条目），0=关
+    volumes:
+      - fakemby-data:/app/data   # 本地库+账号，勿删，删了要重新全量同步
+volumes:
+  fakemby-data:
