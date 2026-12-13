@@ -78,6 +78,10 @@ try {
     CREATE INDEX IF NOT EXISTS idx_items_lib ON items(type_id_1, vod_time DESC, vod_id DESC);
     CREATE INDEX IF NOT EXISTS idx_items_genre ON items(type_id, vod_time DESC, vod_id DESC);
     CREATE INDEX IF NOT EXISTS idx_items_latest ON items(first_seen_at DESC);
+    /* 首页/Rex 的 Items 请求通常没有 ParentId，只按 vod_time 排序。
+       没有这个索引时 SQLite 会扫描整张 items（含 json）再临时排序，
+       十万级条目在 EBS 上会把磁盘读满，请求 backlog 后表现为“连不上”。 */
+    CREATE INDEX IF NOT EXISTS idx_items_time ON items(vod_time DESC, vod_id DESC);
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS detail_cache(vod_id INTEGER PRIMARY KEY, json TEXT, fetched_at INTEGER);
     CREATE TABLE IF NOT EXISTS userdata(item_id TEXT PRIMARY KEY, json TEXT);
