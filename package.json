@@ -1,9 +1,13 @@
 {
   "name": "fakemby",
-  "version": "2.0.0",
-  "description": "Emby-compatible fake server backed by czzy, with admin panel, multi-user accounts and incremental sync to a local SQLite library",
+  "version": "2.1.0",
+  "description": "Emby-compatible fake server backed by MacCMS source, with admin panel, multi-user accounts, local SQLite sync, TMDB matching and transactional online updates",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=22.5" },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
   "license": "MIT"
 }

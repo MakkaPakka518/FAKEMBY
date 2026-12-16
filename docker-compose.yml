@@ -8,12 +8,17 @@ services:
     environment:
       PORT: "8096"
       PANEL_PASSWORD: "change-me-panel-password"  # 面板管理密码，务必改；Emby 账号在面板里创建
+      # 登录 token 密钥，务必改成随机串，例如: openssl rand -hex 32
+      TOKEN_SECRET: "${TOKEN_SECRET:-}"
       SERVER_NAME: "czzy"
       # CZZY_API: "https://api.changzhang.tv/api.php/provide/vod/"
       # SYNC_INTERVAL_MIN: "30"      # 增量同步间隔（分钟）
       # SYNC_CONCURRENCY: "4"        # 首次全量同步并发页数
       # SYNC_OVERLAP_MIN: "60"       # 增量重叠窗口（分钟）
-      # SYNC_FULL_INTERVAL_HOURS: "0" # 定期全量对账（清删除条目），0=关
+      # SYNC_FULL_INTERVAL_HOURS: "168" # 定期全量对账（清删除条目），0=关
+      # TOKEN_TTL_DAYS: "180"        # 新登录 token 有效期（天）
+      # ALLOW_PUBLIC_USERS: "0"      # 设为 1 才允许未登录列出用户名
+      # TMDB_API_KEY: ""             # 也可用环境变量注入 TMDB Key
     volumes:
       - fakemby-data:/app/data   # 本地库+账号，勿删，删了要重新全量同步
 volumes:

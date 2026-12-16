@@ -22,9 +22,14 @@
      Episode/play URLs are fetched on demand (detail cache with TTL;
      PlaybackInfo always live) so stream URLs stay fresh. */
 const http = require('http');
+const https = require('https');
+const dns = require('dns');
+const net = require('net');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
+const updater = require('./updater.js');
 
 const PORT = Number(process.env.PORT || 8096);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -36,39 +41,78 @@ const SEED_PASSWORD = process.env.EMBY_PASSWORD || '';
 const BASE_SERVER_NAME = process.env.SERVER_NAME || 'czzy';
 let SERVER_NAME = BASE_SERVER_NAME;
 const CZZY_API = (process.env.CZZY_API || 'https://api.changzhang.tv/api.php/provide/vod/').replace(/\?$/, '');
-const SECRET = process.env.TOKEN_SECRET || ('fakemby:' + PANEL_PASSWORD + ':' + BASE_SERVER_NAME);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const SERVER_VERSION = updater.currentVersion(__dirname) || require('./package.json').version || '0.0.0';
+const SECRET = process.env.TOKEN_SECRET || ('fakemby:' + PANEL_PASSWORD + ':' + BASE_SERVER_NAME);
+const TOKEN_TTL_DAYS = Math.max(1, Number(process.env.TOKEN_TTL_DAYS || 180));
+const ALLOW_PUBLIC_USERS = process.env.ALLOW_PUBLIC_USERS === '1';
+const IMAGE_MAX_BYTES = Math.min(30 * 1024 * 1024, Math.max(1024 * 1024, Number(process.env.IMAGE_MAX_BYTES || 10 * 1024 * 1024)));
+const IMAGE_TIMEOUT_MS = Math.max(2000, Number(process.env.IMAGE_TIMEOUT_MS || 15000));
+const SERVICE_NAME = process.env.FAKEMBY_SERVICE || 'fakemby';
 const SYNC_INTERVAL_MIN = Math.max(1, Number(process.env.SYNC_INTERVAL_MIN || 30));
 const SYNC_CONCURRENCY = Math.min(16, Math.max(1, Number(process.env.SYNC_CONCURRENCY || 4)));
 const SYNC_OVERLAP_MIN = Math.max(0, Number(process.env.SYNC_OVERLAP_MIN || 60));
 const SYNC_MAX_PAGES = Math.max(1, Number(process.env.SYNC_MAX_PAGES || 50)); // incremental cap per library
-const SYNC_FULL_INTERVAL_HOURS = Math.max(0, Number(process.env.SYNC_FULL_INTERVAL_HOURS || 0)); // 0 = never re-full (deletions not reconciled)
+const SYNC_FULL_INTERVAL_HOURS = Math.max(0, Number(process.env.SYNC_FULL_INTERVAL_HOURS || 168)); // 0 = never re-full (deletions not reconciled)
 const DETAIL_CACHE_MIN = Math.max(0, Number(process.env.DETAIL_CACHE_MIN || 60));
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
 const SERVER_ID = crypto.createHash('md5').update('fakemby:' + BASE_SERVER_NAME).digest('hex');
 
-/* czzy top-level categories (from ac=list class, verified 2026-12-13) */
-const LIBRARIES = [
-  { type: 1, name: '电影', collection: 'movies' },
-  { type: 2, name: '连续剧', collection: 'tvshows' },
-  { type: 4, name: '动漫', collection: 'tvshows' },
-  { type: 3, name: '综艺', collection: 'tvshows' },
-  { type: 5, name: '短剧', collection: 'tvshows' },
-  { type: 8, name: '体育', collection: 'tvshows' },
-];
-const SUBGENRES = {
-  1: [[101,'动作片'],[102,'喜剧片'],[103,'科幻片'],[104,'恐怖片'],[105,'爱情片'],[106,'剧情片'],[107,'战争片'],[6,'纪录片'],[108,'动画片'],[109,'伦理片']],
-  2: [[201,'国产剧'],[202,'欧美剧'],[203,'香港剧'],[204,'韩国剧'],[205,'台湾剧'],[206,'日本剧'],[207,'海外剧'],[208,'泰国剧']],
-  4: [[401,'国产动漫'],[402,'日韩动漫'],[403,'欧美动漫'],[404,'港台动漫'],[405,'海外动漫']],
-  3: [[301,'大陆综艺'],[302,'港台综艺'],[303,'日韩综艺'],[304,'欧美综艺']],
-  5: [[501,'都市脑洞'],[502,'古装仙侠'],[503,'反转爽文'],[504,'重生民国'],[505,'穿越年代'],[506,'现代言情'],[507,'闪婚离婚'],[508,'女恋总裁']],
-  8: [[801,'足球'],[802,'篮球']],
+/* 源站配置：默认 czzy；可用 DATA_DIR/source-config.json 或 SOURCE_CONFIG_JSON 覆盖，
+   方便接入其它 MacCMS 源（库分类/子分类/Referer/播放域名改写规则）。 */
+const DEFAULT_SOURCE_CONFIG = {
+  referer: (() => { try { return new URL(CZZY_API).origin + '/'; } catch { return 'https://changzhang.tv/'; } })(),
+  playDomains: ['czzyplay.com'],
+  libraries: [
+    { type: 1, name: '电影', collection: 'movies', tmdb: true },
+    { type: 2, name: '连续剧', collection: 'tvshows', tmdb: true },
+    { type: 4, name: '动漫', collection: 'tvshows', tmdb: true },
+    { type: 3, name: '综艺', collection: 'tvshows', tmdb: true },
+    { type: 5, name: '短剧', collection: 'tvshows', tmdb: false },
+    { type: 8, name: '体育', collection: 'tvshows', tmdb: false },
+  ],
+  subgenres: {
+    1: [[101,'动作片'],[102,'喜剧片'],[103,'科幻片'],[104,'恐怖片'],[105,'爱情片'],[106,'剧情片'],[107,'战争片'],[6,'纪录片'],[108,'动画片'],[109,'伦理片']],
+    2: [[201,'国产剧'],[202,'欧美剧'],[203,'香港剧'],[204,'韩国剧'],[205,'台湾剧'],[206,'日本剧'],[207,'海外剧'],[208,'泰国剧']],
+    4: [[401,'国产动漫'],[402,'日韩动漫'],[403,'欧美动漫'],[404,'港台动漫'],[405,'海外动漫']],
+    3: [[301,'大陆综艺'],[302,'港台综艺'],[303,'日韩综艺'],[304,'欧美综艺']],
+    5: [[501,'都市脑洞'],[502,'古装仙侠'],[503,'反转爽文'],[504,'重生民国'],[505,'穿越年代'],[506,'现代言情'],[507,'闪婚离婚'],[508,'女恋总裁']],
+    8: [[801,'足球'],[802,'篮球']],
+  },
 };
+function loadSourceConfig() {
+  let cfg = JSON.parse(JSON.stringify(DEFAULT_SOURCE_CONFIG));
+  const merge = raw => {
+    if (!raw || typeof raw !== 'object') return;
+    if (raw.referer) cfg.referer = String(raw.referer);
+    if (Array.isArray(raw.playDomains)) cfg.playDomains = raw.playDomains.map(String).filter(Boolean);
+    if (Array.isArray(raw.libraries) && raw.libraries.length) cfg.libraries = raw.libraries;
+    if (raw.subgenres && typeof raw.subgenres === 'object') cfg.subgenres = raw.subgenres;
+  };
+  try {
+    const file = path.join(DATA_DIR, 'source-config.json');
+    if (fs.existsSync(file)) merge(JSON.parse(fs.readFileSync(file, 'utf8')));
+  } catch (e) { console.error('[config] source-config.json 读取失败:', e.message); }
+  if (process.env.SOURCE_CONFIG_JSON) {
+    try { merge(JSON.parse(process.env.SOURCE_CONFIG_JSON)); }
+    catch (e) { console.error('[config] SOURCE_CONFIG_JSON 解析失败:', e.message); }
+  }
+  if (process.env.SOURCE_REFERER) cfg.referer = process.env.SOURCE_REFERER;
+  if (process.env.SOURCE_PLAY_DOMAINS) cfg.playDomains = process.env.SOURCE_PLAY_DOMAINS.split(',').map(x => x.trim()).filter(Boolean);
+  return cfg;
+}
+const SOURCE_CONFIG = loadSourceConfig();
+const SITE_REFERER = SOURCE_CONFIG.referer;
+const PLAY_DOMAINS = SOURCE_CONFIG.playDomains.map(d => String(d).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+const LIBRARIES = SOURCE_CONFIG.libraries.map(l => ({ type: Number(l.type), name: String(l.name), collection: l.collection === 'movies' ? 'movies' : 'tvshows' }));
+const SUBGENRES = SOURCE_CONFIG.subgenres;
+const TMDB_TYPES = SOURCE_CONFIG.libraries.filter(l => l.tmdb !== false).map(l => Number(l.type));
 const SYNC_ONLY = (process.env.SYNC_ONLY_TYPES || '').split(',').map(s => Number(s.trim())).filter(Boolean);
 const SYNC_LIBS = SYNC_ONLY.length ? LIBRARIES.filter(l => SYNC_ONLY.includes(l.type)) : LIBRARIES;
 
 /* ---------------- local DB (node:sqlite, zero deps) ---------------- */
 let db = null;
+let ftsEnabled = false;
 try {
   const { DatabaseSync } = require('node:sqlite');
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -95,7 +139,15 @@ try {
     CREATE INDEX IF NOT EXISTS idx_tmdb_matches_tmdb ON tmdb_matches(tmdb_id);
     CREATE TABLE IF NOT EXISTS users(
       id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
-      salt TEXT NOT NULL, pass_hash TEXT NOT NULL, created_at INTEGER);`);
+      salt TEXT NOT NULL, pass_hash TEXT NOT NULL, created_at INTEGER);
+    CREATE TABLE IF NOT EXISTS sessions(
+      token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, client TEXT, device_id TEXT, device_name TEXT,
+      ip TEXT, created_at INTEGER, last_seen_at INTEGER, expires_at INTEGER);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+    CREATE TABLE IF NOT EXISTS tmdb_failed(
+      vod_id INTEGER PRIMARY KEY, error TEXT, attempts INTEGER DEFAULT 1, updated_at INTEGER);
+    CREATE TABLE IF NOT EXISTS full_seen(
+      lib_type INTEGER NOT NULL, vod_id INTEGER NOT NULL, PRIMARY KEY(lib_type, vod_id));`);
   // migrate legacy userdata (item_id PK) to per-user rows
   const udCols = db.prepare("PRAGMA table_info(userdata)").all().map(c => c.name);
   if (!udCols.includes('user_id')) {
@@ -103,19 +155,76 @@ try {
       INSERT OR IGNORE INTO userdata_v2 SELECT 'legacy', item_id, json FROM userdata;
       DROP TABLE userdata; ALTER TABLE userdata_v2 RENAME TO userdata;`);
   }
+  const itemCols = db.prepare("PRAGMA table_info(items)").all().map(c => c.name);
+  if (!itemCols.includes('score')) db.exec('ALTER TABLE items ADD COLUMN score REAL');
+  const userCols = db.prepare("PRAGMA table_info(users)").all().map(c => c.name);
+  if (!userCols.includes('legacy_revoked')) db.exec('ALTER TABLE users ADD COLUMN legacy_revoked INTEGER DEFAULT 0');
+  // FTS5 trigram 中文子串索引；SQLite 不支持时降级为 LIKE
+  try {
+    db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+        name, sub, content='items', content_rowid='vod_id', tokenize='trigram');
+      CREATE TRIGGER IF NOT EXISTS items_fts_ai AFTER INSERT ON items BEGIN
+        INSERT INTO items_fts(rowid,name,sub) VALUES(new.vod_id,new.name,new.sub); END;
+      CREATE TRIGGER IF NOT EXISTS items_fts_ad AFTER DELETE ON items BEGIN
+        INSERT INTO items_fts(items_fts,rowid,name,sub) VALUES('delete',old.vod_id,old.name,old.sub); END;
+      CREATE TRIGGER IF NOT EXISTS items_fts_au AFTER UPDATE OF name,sub ON items BEGIN
+        INSERT INTO items_fts(items_fts,rowid,name,sub) VALUES('delete',old.vod_id,old.name,old.sub);
+        INSERT INTO items_fts(rowid,name,sub) VALUES(new.vod_id,new.name,new.sub); END;`);
+    const hasItems = Number(db.prepare('SELECT COUNT(*) c FROM items').get().c) > 0;
+    const hasFts = Number(db.prepare('SELECT COUNT(*) c FROM items_fts').get().c) > 0;
+    if (hasItems && !hasFts) db.exec("INSERT INTO items_fts(items_fts) VALUES('rebuild')");
+    ftsEnabled = true;
+  } catch (e) {
+    console.error('[db] FTS5 trigram 不可用，搜索将回退 LIKE:', e.message);
+  }
 } catch (e) {
   console.error('[db] node:sqlite unavailable (' + e.message + '), running live-only mode; use Node >=22.5 for incremental sync');
   db = null;
 }
 const metaGet = k => { if (!db) return null; const r = db.prepare('SELECT value FROM meta WHERE key=?').get(k); return r ? r.value : null; };
 const metaSet = (k, v) => { if (db) db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)); };
+const metaDel = k => { if (db) db.prepare('DELETE FROM meta WHERE key=?').run(k); };
 if (db) { const savedServerName = metaGet('server_name'); if (savedServerName) SERVER_NAME = savedServerName; }
 
 /* ---------------- TMDB aggregation matching state ---------------- */
-const TMDB_TYPES = [1, 2, 3, 4]; // 电影、连续剧、综艺、动漫
 const TMDB_BASE = process.env.TMDB_BASE || 'https://api.themoviedb.org/3';
 const TMDB_DELAY_MS = Math.max(120, Number(process.env.TMDB_DELAY_MS || 320));
-let TMDB_KEY = db ? String(metaGet('tmdb_api_key') || '') : '';
+const TMDB_KEY_ENV = String(process.env.TMDB_API_KEY || '').trim();
+function tmdbCryptoKey() {
+  return crypto.scryptSync(SECRET, 'fakemby-tmdb-key-v1', 32);
+}
+function encryptMetaSecret(plain) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', tmdbCryptoKey(), iv);
+  const enc = Buffer.concat([cipher.update(String(plain), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, enc]).toString('base64');
+}
+function decryptMetaSecret(value) {
+  const buf = Buffer.from(String(value || ''), 'base64');
+  if (buf.length < 29) throw new Error('密文损坏');
+  const iv = buf.subarray(0, 12), tag = buf.subarray(12, 28), enc = buf.subarray(28);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', tmdbCryptoKey(), iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+}
+function loadStoredTmdbKey() {
+  if (!db) return '';
+  const enc = metaGet('tmdb_api_key_enc');
+  if (enc) {
+    try { return decryptMetaSecret(enc); }
+    catch (e) { console.error('[tmdb] 已保存的 API Key 无法解密（TOKEN_SECRET 变更？），请重新填写'); return ''; }
+  }
+  const legacy = String(metaGet('tmdb_api_key') || '');
+  if (legacy) {
+    try {
+      metaSet('tmdb_api_key_enc', encryptMetaSecret(legacy));
+      db.prepare('DELETE FROM meta WHERE key=?').run('tmdb_api_key');
+    } catch (e) { console.error('[tmdb] API Key 加密迁移失败:', e.message); }
+  }
+  return legacy;
+}
+let TMDB_KEY = TMDB_KEY_ENV || loadStoredTmdbKey();
 let TMDB_ENABLED = !!db && metaGet('tmdb_enabled') === '1';
 const tmdbMap = new Map();
 if (db) {
@@ -136,8 +245,23 @@ let tmdbFull = { running: false, stopRequested: false, started: metaGet('tmdb_fu
 let tmdbInc = { running: false, stopRequested: false, cursor: readTmdbIncCursor(),
   since: Number(metaGet('tmdb_incremental_since') || 0),
   processed: 0, matched: 0, failed: 0, lastRunAt: null, error: '' };
-const tmdbInFlight = new Set();
+const tmdbInFlight = new Map();
 let tmdbIncTimer = null;
+const tmdbRetry = { running: false, stopRequested: false, processed: 0, matched: 0,
+  failed: 0, total: 0, current: '', startedAt: null, finishedAt: null, error: '' };
+function tmdbMarkFailed(vodId, err) {
+  if (!db) return;
+  db.prepare(`INSERT INTO tmdb_failed(vod_id,error,attempts,updated_at) VALUES(?,?,1,?)
+    ON CONFLICT(vod_id) DO UPDATE SET error=excluded.error, attempts=tmdb_failed.attempts+1, updated_at=excluded.updated_at`)
+    .run(Number(vodId), String(err || '未匹配').slice(0, 300), Date.now());
+}
+function tmdbClearFailed(vodId) {
+  if (db) db.prepare('DELETE FROM tmdb_failed WHERE vod_id=?').run(Number(vodId));
+}
+function tmdbFailedCount() {
+  if (!db) return 0;
+  return Number(db.prepare('SELECT COUNT(*) c FROM tmdb_failed').get().c);
+}
 const libComplete = type => !!db && metaGet('full_done_' + type) === '1';
 /* COUNT(*) on 12 万条 items 仍会扫一遍索引；首页会并发打很多
    Items 请求，逐个 count 会把本来已经变小的 I/O 又叠起来。
@@ -160,11 +284,11 @@ function hashPassword(password, salt) {
   return crypto.scryptSync(String(password), salt, 64).toString('hex');
 }
 function listUsers() {
-  if (db) return db.prepare('SELECT id, username, salt, pass_hash, created_at FROM users ORDER BY created_at').all();
+  if (db) return db.prepare('SELECT id, username, salt, pass_hash, created_at, legacy_revoked FROM users ORDER BY created_at').all();
   return [...memUsers.values()];
 }
 function findUser(username) {
-  if (db) return db.prepare('SELECT id, username, salt, pass_hash, created_at FROM users WHERE username=?').get(String(username)) || null;
+  if (db) return db.prepare('SELECT id, username, salt, pass_hash, created_at, legacy_revoked FROM users WHERE username=?').get(String(username)) || null;
   return memUsers.get(String(username)) || null;
 }
 function createUser(username, password) {
@@ -181,7 +305,7 @@ function createUser(username, password) {
   return user;
 }
 function deleteUser(id) {
-  if (db) { db.prepare('DELETE FROM users WHERE id=?').run(id); db.prepare('DELETE FROM userdata WHERE user_id=?').run(id); }
+  if (db) { db.prepare('DELETE FROM sessions WHERE user_id=?').run(id); db.prepare('DELETE FROM users WHERE id=?').run(id); db.prepare('DELETE FROM userdata WHERE user_id=?').run(id); }
   for (const [name, u] of memUsers) if (u.id === id) memUsers.delete(name);
   for (const k of [...userData.keys()]) if (k.startsWith(id + '|')) userData.delete(k);
 }
@@ -189,8 +313,11 @@ function resetUserPassword(id, password) {
   if (!password) throw Object.assign(new Error('密码不能为空'), { status: 400 });
   const salt = crypto.randomBytes(16).toString('hex');
   const passHash = hashPassword(password, salt);
-  if (db) db.prepare('UPDATE users SET salt=?, pass_hash=? WHERE id=?').run(salt, passHash, id);
-  for (const u of memUsers.values()) if (u.id === id) { u.salt = salt; u.pass_hash = passHash; }
+  if (db) {
+    db.prepare('UPDATE users SET salt=?, pass_hash=?, legacy_revoked=1 WHERE id=?').run(salt, passHash, id);
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);
+  }
+  for (const u of memUsers.values()) if (u.id === id) { u.salt = salt; u.pass_hash = passHash; u.legacy_revoked = 1; }
 }
 function verifyUser(username, password) {
   const u = findUser(username);
@@ -200,11 +327,89 @@ function verifyUser(username, password) {
   return got.length === want.length && crypto.timingSafeEqual(got, want) ? u : null;
 }
 const tokenFor = u => crypto.createHmac('sha256', SECRET).update(u.id + ':' + u.username + ':' + u.pass_hash).digest('hex');
+const hashToken = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+const sessionTouch = new Map();
+function createSession(u, info = {}) {
+  if (!db) return tokenFor(u);
+  const raw = 'sess_' + crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  db.prepare(`INSERT INTO sessions(token_hash,user_id,client,device_id,device_name,ip,created_at,last_seen_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(hashToken(raw), u.id, String(info.client || '').slice(0, 80),
+    String(info.deviceId || '').slice(0, 120), String(info.deviceName || '').slice(0, 120),
+    String(info.ip || '').slice(0, 64), now, now, now + TOKEN_TTL_DAYS * 86400000);
+  return raw;
+}
+function listSessions(userId) {
+  if (!db) return [];
+  const rows = userId
+    ? db.prepare(`SELECT s.token_hash,s.user_id,u.username,s.client,s.device_id,s.device_name,s.ip,s.created_at,s.last_seen_at,s.expires_at
+        FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.user_id=? ORDER BY s.last_seen_at DESC`).all(userId)
+    : db.prepare(`SELECT s.token_hash,s.user_id,u.username,s.client,s.device_id,s.device_name,s.ip,s.created_at,s.last_seen_at,s.expires_at
+        FROM sessions s JOIN users u ON u.id=s.user_id ORDER BY s.last_seen_at DESC`).all();
+  return rows.map(r => ({ id: String(r.token_hash).slice(0, 12), tokenHash: r.token_hash, userId: r.user_id,
+    username: r.username, client: r.client || '', deviceId: r.device_id || '', deviceName: r.device_name || '',
+    ip: r.ip || '', createdAt: r.created_at, lastSeenAt: r.last_seen_at, expiresAt: r.expires_at }));
+}
+function revokeSession(idOrHash) {
+  if (!db) return false;
+  const raw = String(idOrHash || '');
+  if (raw.length === 64) return db.prepare('DELETE FROM sessions WHERE token_hash=?').run(raw).changes > 0;
+  const rows = db.prepare('SELECT token_hash FROM sessions WHERE token_hash LIKE ?').all(raw + '%');
+  if (rows.length !== 1) return false;
+  return db.prepare('DELETE FROM sessions WHERE token_hash=?').run(rows[0].token_hash).changes > 0;
+}
+function revokeUserSessions(id) {
+  if (!db) return 0;
+  const n = db.prepare('DELETE FROM sessions WHERE user_id=?').run(id).changes;
+  db.prepare('UPDATE users SET legacy_revoked=1 WHERE id=?').run(id);
+  for (const k of [...sessionTouch.keys()]) if (k.startsWith(id + ':')) sessionTouch.delete(k);
+  return n;
+}
 function userByToken(token) {
   if (!token) return null;
-  for (const u of listUsers()) if (tokenFor(u) === token) return u;
+  if (String(token).startsWith('sess_') && db) {
+    const th = hashToken(token);
+    const row = db.prepare(`SELECT s.user_id,s.expires_at,s.last_seen_at,u.id,u.username,u.salt,u.pass_hash,u.created_at,u.legacy_revoked
+      FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`).get(th);
+    if (!row) return null;
+    const now = Date.now();
+    if (Number(row.expires_at || 0) <= now) { db.prepare('DELETE FROM sessions WHERE token_hash=?').run(th); return null; }
+    const key = row.user_id + ':' + th;
+    if (now - (sessionTouch.get(key) || 0) > 300000) {
+      sessionTouch.set(key, now);
+      const exp = now + TOKEN_TTL_DAYS * 86400000;
+      try { db.prepare('UPDATE sessions SET last_seen_at=?, expires_at=? WHERE token_hash=?').run(now, exp, th); } catch {}
+    }
+    return { id: row.id, username: row.username, salt: row.salt, pass_hash: row.pass_hash, created_at: row.created_at, legacy_revoked: row.legacy_revoked };
+  }
+  for (const u of listUsers()) {
+    if (u.legacy_revoked) continue;
+    const want = tokenFor(u);
+    if (token.length === want.length && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(want))) return u;
+  }
   return null;
 }
+/* 登录失败限流：按来源 IP / 账号计数，避免面板与 Emby 登录被暴力尝试。 */
+const loginFailures = new Map();
+function clientIp(req) { return String((req.socket && req.socket.remoteAddress) || 'unknown').replace(/^::ffff:/, ''); }
+function loginLimitRetry(key) {
+  const e = loginFailures.get(key);
+  if (!e) return 0;
+  const now = Date.now();
+  if (e.blockedUntil && e.blockedUntil > now) return Math.ceil((e.blockedUntil - now) / 1000);
+  if (now - e.first > 15 * 60000) { loginFailures.delete(key); return 0; }
+  return 0;
+}
+function recordLoginFailure(key, maxFails = 8, blockMs = 10 * 60000) {
+  const now = Date.now();
+  let e = loginFailures.get(key);
+  if (!e || now - e.first > 15 * 60000) e = { count: 0, first: now, blockedUntil: 0 };
+  e.count++;
+  if (e.count >= maxFails) e.blockedUntil = now + blockMs;
+  loginFailures.set(key, e);
+  if (loginFailures.size > 2000) { for (const [k, v] of loginFailures) if (v.blockedUntil < now && now - v.first > 900000) loginFailures.delete(k); }
+}
+function clearLoginFailures(key) { loginFailures.delete(key); }
 if (SEED_USERNAME && SEED_PASSWORD && !findUser(SEED_USERNAME)) {
   try { createUser(SEED_USERNAME, SEED_PASSWORD); console.log('[users] seeded Emby user from env:', SEED_USERNAME); }
   catch (e) { console.error('[users] seed failed:', e.message); }
@@ -254,7 +459,7 @@ async function czzy(fields, ttl = 300000, opts = {}) {
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const res = await fetch(CZZY_API + '?' + qs, {
-        headers: { 'User-Agent': UA, Referer: 'https://changzhang.tv/' },
+        headers: { 'User-Agent': UA, Referer: SITE_REFERER },
         signal: AbortSignal.timeout(timeout),
       });
       if (!res.ok) throw new Error('czzy HTTP ' + res.status);
@@ -268,8 +473,11 @@ async function czzy(fields, ttl = 300000, opts = {}) {
 }
 const clean = v => String(v == null ? '' : v).replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
 function shareToPlay(url) {
-  const m = /^https:\/\/((?:[A-Za-z0-9-]+\.)*czzyplay\.com)\/(?:share|play)\/([1-9]\d*)\/([A-Za-z0-9_-]{1,64})(?:\/index\.m3u8)?\/?(?:[?#].*)?$/.exec(String(url || ''));
-  return m ? 'https://' + m[1] + '/play/' + m[2] + '/' + m[3] + '/index.m3u8' : String(url || '');
+  const raw = String(url || '').trim();
+  if (!PLAY_DOMAINS.length) return raw;
+  const hostRe = '(?:[A-Za-z0-9-]+\\.)*(?:' + PLAY_DOMAINS.join('|') + ')';
+  const m = new RegExp('^https:\\/\\/(' + hostRe + ')\\/(?:share|play)\\/([1-9]\\d*)\\/([A-Za-z0-9_-]{1,64})(?:\\/index\\.m3u8)?\\/?(?:[?#].*)?$', 'i').exec(raw);
+  return m ? 'https://' + m[1] + '/play/' + m[2] + '/' + m[3] + '/index.m3u8' : raw;
 }
 function parseGroups(vod) {
   const names = String(vod.vod_play_from || '').split('$$$');
@@ -366,7 +574,10 @@ async function tmdbSaveKey(key) {
   const k = String(key || '').trim().replace(/^Bearer\s+/i, '').trim();
   if (!k) return false;
   await tmdbValidateKey(k);
-  if (db) metaSet('tmdb_api_key', k);
+  if (db) {
+    metaSet('tmdb_api_key_enc', encryptMetaSecret(k));
+    db.prepare('DELETE FROM meta WHERE key=?').run('tmdb_api_key');
+  }
   TMDB_KEY = k;
   return true;
 }
@@ -389,14 +600,19 @@ function setTmdbIncCursor(cursor) {
     metaSet('tmdb_incremental_since', cursor.firstSeen);
   }
 }
-function tmdbEligibleCount() { return db ? localCount('WHERE type_id_1 IN (1,2,3,4)') : 0; }
+const tmdbTypeSql = () => 'IN (' + (TMDB_TYPES.length ? TMDB_TYPES : [1,2,3,4]).join(',') + ')';
+function tmdbEligibleCount() { return db ? localCount('WHERE type_id_1 ' + tmdbTypeSql()) : 0; }
 function tmdbMatchedCount() {
   if (!db) return 0;
-  return Number(db.prepare('SELECT COUNT(*) c FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 IN (1,2,3,4)').get().c);
+  return Number(db.prepare(`SELECT COUNT(*) c FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 ${tmdbTypeSql()}`).get().c);
 }
 function tmdbStatus() {
   return {
-    enabled: TMDB_ENABLED, keySet: !!TMDB_KEY, eligible: tmdbEligibleCount(), matched: tmdbMatchedCount(),
+    enabled: TMDB_ENABLED, keySet: !!TMDB_KEY, keyFromEnv: !!TMDB_KEY_ENV,
+    eligible: tmdbEligibleCount(), matched: tmdbMatchedCount(), failedCount: tmdbFailedCount(),
+    retry: { running: tmdbRetry.running, processed: tmdbRetry.processed, matched: tmdbRetry.matched,
+      failed: tmdbRetry.failed, total: tmdbRetry.total, current: tmdbRetry.current,
+      startedAt: tmdbRetry.startedAt, finishedAt: tmdbRetry.finishedAt, error: tmdbRetry.error },
     full: { running: tmdbFull.running, stopRequested: tmdbFull.stopRequested, started: tmdbFull.started,
       done: tmdbFull.done, cursor: !!tmdbFull.cursor, processed: tmdbFull.processed, matched: tmdbFull.matched,
       failed: tmdbFull.failed, skipped: tmdbFull.skipped, total: tmdbFull.total,
@@ -549,15 +765,22 @@ async function tmdbMatchVod(vod, opts = {}) {
   const id = Number(vod.vod_id);
   const existing = tmdbMap.get(id);
   if (existing && !opts.force) return existing;
-  if (tmdbInFlight.has(id)) return null;
-  tmdbInFlight.add(id);
-  try {
+  // 同一作品正在后台匹配时，手动匹配等它结束再执行，而不是直接返回“匹配失败”。
+  if (tmdbInFlight.has(id)) {
+    try { await tmdbInFlight.get(id); } catch {}
+    if (!opts.force) return tmdbMap.get(id) || null;
+  }
+  const job = (async () => {
     const match = opts.manualId
       ? await tmdbManualMatch(vod, opts.manualId, opts.manualType)
       : await tmdbAutoMatch(vod);
-    if (!match) return null;
+    if (!match) { if (!opts.manualId) tmdbMarkFailed(id, '未匹配到可靠的 TMDB 条目'); return null; }
+    tmdbClearFailed(id);
     return saveTmdbMatch(vod, match, opts.manualId ? 'manual' : 'auto');
-  } finally { tmdbInFlight.delete(id); }
+  })();
+  tmdbInFlight.set(id, job);
+  try { return await job; }
+  finally { if (tmdbInFlight.get(id) === job) tmdbInFlight.delete(id); }
 }
 function startTmdbFull(reset = false) {
   if (!TMDB_ENABLED) throw Object.assign(new Error('TMDB 聚合匹配未开启'), { status: 400 });
@@ -584,7 +807,7 @@ async function runTmdbFull() {
   try {
     while (TMDB_ENABLED && !tmdbFull.stopRequested) {
       const args = [];
-      let where = 'WHERE type_id_1 IN (1,2,3,4)';
+      let where = 'WHERE type_id_1 ' + tmdbTypeSql();
       if (tmdbFull.cursor) {
         where += ' AND (first_seen_at < ? OR (first_seen_at = ? AND vod_id < ?))';
         args.push(tmdbFull.cursor.firstSeen, tmdbFull.cursor.firstSeen, tmdbFull.cursor.vodId);
@@ -598,12 +821,13 @@ async function runTmdbFull() {
         tmdbFull.current = clean(vod.vod_name);
         tmdbFull.processed++;
         try {
-          if (tmdbMap.has(Number(row.vod_id))) tmdbFull.skipped++;
-          else if (await tmdbMatchVod(vod)) tmdbFull.matched++;
+          if (tmdbMap.has(Number(row.vod_id))) { tmdbFull.skipped++; tmdbClearFailed(row.vod_id); }
+          else if (await tmdbMatchVod(vod)) { tmdbFull.matched++; tmdbClearFailed(row.vod_id); }
           else tmdbFull.failed++;
         } catch (e) {
           tmdbFull.failed++;
           tmdbFull.error = e.message;
+          tmdbMarkFailed(row.vod_id, e.message);
           if (e.status === 401) tmdbFull.stopRequested = true;
           console.error('[tmdb] match failed #' + row.vod_id + ':', e.message);
         }
@@ -645,7 +869,7 @@ async function runTmdbIncremental() {
   try {
     while (TMDB_ENABLED && !tmdbInc.stopRequested) {
       const rows = db.prepare(`SELECT vod_id, first_seen_at, json FROM items
-        WHERE type_id_1 IN (1,2,3,4)
+        WHERE type_id_1 ${tmdbTypeSql()}
           AND (first_seen_at > ? OR (first_seen_at = ? AND vod_id > ?))
         ORDER BY first_seen_at ASC, vod_id ASC LIMIT 50`)
         .all(cursor.firstSeen, cursor.firstSeen, cursor.vodId);
@@ -654,11 +878,12 @@ async function runTmdbIncremental() {
         if (!TMDB_ENABLED || tmdbInc.stopRequested) break;
         const vod = rowToVod(row);
         try {
-          if (tmdbMap.has(Number(row.vod_id))) tmdbInc.processed++;
-          else if (await tmdbMatchVod(vod)) { tmdbInc.matched++; tmdbInc.processed++; }
+          if (tmdbMap.has(Number(row.vod_id))) { tmdbInc.processed++; tmdbClearFailed(row.vod_id); }
+          else if (await tmdbMatchVod(vod)) { tmdbInc.matched++; tmdbInc.processed++; tmdbClearFailed(row.vod_id); }
           else tmdbInc.failed++;
         } catch (e) {
           tmdbInc.failed++; tmdbInc.error = e.message;
+          tmdbMarkFailed(row.vod_id, e.message);
           if (e.status === 401) tmdbInc.stopRequested = true;
           console.error('[tmdb] incremental match failed #' + row.vod_id + ':', e.message);
         }
@@ -672,6 +897,46 @@ async function runTmdbIncremental() {
     tmdbInc.error = e.message;
     console.error('[tmdb] incremental error:', e.message);
   } finally { tmdbInc.running = false; tmdbInc.stopRequested = false; }
+}
+async function runTmdbRetryFailed() {
+  if (!db || !TMDB_ENABLED || !TMDB_KEY || tmdbRetry.running) return;
+  tmdbRetry.running = true; tmdbRetry.stopRequested = false;
+  tmdbRetry.processed = 0; tmdbRetry.matched = 0; tmdbRetry.failed = 0;
+  tmdbRetry.error = ''; tmdbRetry.startedAt = new Date().toISOString(); tmdbRetry.finishedAt = null;
+  tmdbRetry.total = tmdbFailedCount();
+  console.log('[tmdb] retry failed start: total=' + tmdbRetry.total);
+  try {
+    while (TMDB_ENABLED && !tmdbRetry.stopRequested) {
+      const rows = db.prepare(`SELECT i.vod_id, i.json FROM tmdb_failed f JOIN items i ON i.vod_id=f.vod_id
+        ORDER BY f.updated_at ASC LIMIT 30`).all();
+      if (!rows.length) break;
+      for (const row of rows) {
+        if (!TMDB_ENABLED || tmdbRetry.stopRequested) break;
+        const vod = rowToVod({ json: row.json, first_seen_at: Date.now() });
+        tmdbRetry.current = clean(vod.vod_name);
+        tmdbRetry.processed++;
+        try {
+          if (tmdbMap.has(Number(row.vod_id))) { tmdbClearFailed(row.vod_id); continue; }
+          const match = await tmdbMatchVod(vod);
+          if (match) { tmdbRetry.matched++; tmdbClearFailed(row.vod_id); }
+          else tmdbRetry.failed++;
+        } catch (e) {
+          tmdbRetry.failed++; tmdbRetry.error = e.message;
+          tmdbMarkFailed(row.vod_id, e.message);
+          if (e.status === 401) tmdbRetry.stopRequested = true;
+          console.error('[tmdb] retry failed #' + row.vod_id + ':', e.message);
+        }
+        await tmdbSleep(TMDB_DELAY_MS);
+      }
+    }
+    console.log('[tmdb] retry failed done: processed=' + tmdbRetry.processed + ' matched=' + tmdbRetry.matched);
+  } catch (e) {
+    tmdbRetry.error = e.message;
+    console.error('[tmdb] retry failed error:', e.message);
+  } finally {
+    tmdbRetry.running = false; tmdbRetry.stopRequested = false; tmdbRetry.current = '';
+    tmdbRetry.finishedAt = new Date().toISOString();
+  }
 }
 async function setTmdbEnabled(enabled, key) {
   if (enabled) {
@@ -729,13 +994,14 @@ async function windowOf(fields, start, limit) {
 
 /* ---------------- incremental sync ---------------- */
 const syncState = { running: false, startedAt: null, lastFinishedAt: null, lastStats: null, timer: null };
-function upsertPage(list, firstSeenMode) {
+function upsertPage(list, firstSeenMode, scanLibType) {
   // firstSeenMode: 'source' (full sync: first_seen = vod_time_add) | 'now' (incremental new items)
   const stats = { added: 0, updated: 0, unchanged: 0 };
-  const sel = db.prepare('SELECT vod_time FROM items WHERE vod_id=?');
-  const ins = db.prepare(`INSERT INTO items(vod_id,type_id,type_id_1,name,sub,year,vod_time,vod_time_add,first_seen_at,json)
-    VALUES(?,?,?,?,?,?,?,?,?,?)`);
-  const upd = db.prepare(`UPDATE items SET type_id=?,type_id_1=?,name=?,sub=?,year=?,vod_time=?,vod_time_add=?,json=? WHERE vod_id=?`);
+  const sel = db.prepare('SELECT vod_time, json FROM items WHERE vod_id=?');
+  const ins = db.prepare(`INSERT INTO items(vod_id,type_id,type_id_1,name,sub,year,vod_time,vod_time_add,first_seen_at,json,score)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
+  const upd = db.prepare(`UPDATE items SET type_id=?,type_id_1=?,name=?,sub=?,year=?,vod_time=?,vod_time_add=?,json=?,score=? WHERE vod_id=?`);
+  const seenIns = scanLibType ? db.prepare('INSERT OR IGNORE INTO full_seen(lib_type,vod_id) VALUES(?,?)') : null;
   const delDetail = db.prepare('DELETE FROM detail_cache WHERE vod_id=?');
   db.exec('BEGIN');
   try {
@@ -743,18 +1009,20 @@ function upsertPage(list, firstSeenMode) {
       const id = Number(v.vod_id); if (!id) continue;
       const parent = Number(v.type_id_1 || Math.floor(Number(v.type_id || 0) / 100));
       const year = Number(String(v.vod_year || '').slice(0, 4)) || null;
+      const score = Number(v.vod_score) || null;
       const json = JSON.stringify(trimVod(v));
+      if (seenIns) seenIns.run(scanLibType, id);
       const old = sel.get(id);
       if (!old) {
         const firstSeen = firstSeenMode === 'source' && Number(v.vod_time_add) > 0
           ? Number(v.vod_time_add) * 1000 : Date.now();
         ins.run(id, Number(v.type_id) || null, parent, clean(v.vod_name), clean(v.vod_sub), year,
-          String(v.vod_time || ''), Number(v.vod_time_add) || null, firstSeen, json);
+          String(v.vod_time || ''), Number(v.vod_time_add) || null, firstSeen, json, score);
         stats.added++;
-      } else if (old.vod_time !== String(v.vod_time || '')) {
+      } else if (old.vod_time !== String(v.vod_time || '') || old.json !== json) {
         upd.run(Number(v.type_id) || null, parent, clean(v.vod_name), clean(v.vod_sub), year,
-          String(v.vod_time || ''), Number(v.vod_time_add) || null, json, id);
-        delDetail.run(id); // play data may have changed; refetch on demand
+          String(v.vod_time || ''), Number(v.vod_time_add) || null, json, score, id);
+        delDetail.run(id); // 元数据或播放数据可能变化，失效缓存
         stats.updated++;
       } else stats.unchanged++;
     }
@@ -766,11 +1034,46 @@ function upsertPage(list, firstSeenMode) {
 }
 const addStats = (a, b) => { a.added += b.added; a.updated += b.updated; a.unchanged += b.unchanged; a.pages = (a.pages || 0) + (b.pages || 0); return a; };
 
+function deleteMissingForLib(libType) {
+  const gone = db.prepare(`SELECT vod_id FROM items WHERE type_id_1=?
+    AND NOT EXISTS (SELECT 1 FROM full_seen s WHERE s.lib_type=? AND s.vod_id=items.vod_id)`).all(libType, libType)
+    .map(r => Number(r.vod_id));
+  if (!gone.length) return 0;
+  const delItem = db.prepare('DELETE FROM items WHERE vod_id=?');
+  const delDetail = db.prepare('DELETE FROM detail_cache WHERE vod_id=?');
+  const delMatch = db.prepare('DELETE FROM tmdb_matches WHERE vod_id=?');
+  const delFailed = db.prepare('DELETE FROM tmdb_failed WHERE vod_id=?');
+  const delUd = db.prepare('DELETE FROM userdata WHERE item_id=? OR item_id=? OR item_id LIKE ?');
+  db.exec('BEGIN');
+  try {
+    for (const id of gone) {
+      delItem.run(id); delDetail.run(id); delMatch.run(id); delFailed.run(id);
+      delUd.run('czzy-vod-' + id, 'czzy-season-' + id, 'czzy-ep-' + id + '-%');
+      tmdbMap.delete(id);
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  const goneSet = new Set(gone);
+  for (const key of [...userData.keys()]) {
+    const itemId = key.slice(key.indexOf('|') + 1);
+    const m = /^czzy-(?:vod|season|ep)-(\d+)/.exec(itemId);
+    if (m && goneSet.has(Number(m[1]))) userData.delete(key);
+  }
+  countCache.clear(); libraryCoverCache.clear();
+  return gone.length;
+}
+
 async function syncLibFull(lib) {
-  const stats = { added: 0, updated: 0, unchanged: 0, pages: 0 };
+  const stats = { added: 0, updated: 0, unchanged: 0, pages: 0, deleted: 0 };
   let page = Math.max(1, Number(metaGet('full_next_page_' + lib.type) || 1));
   let pagecount = Number(metaGet('full_pagecount_' + lib.type) || 0) || Infinity;
+  const wasActive = metaGet('full_scan_active_' + lib.type) === '1';
+  // 新的一轮全量从第 1 页开始清空“本轮见过”集合；从旧版检查点续跑时无法补齐前面的 seen，跳过本次删除对账。
+  const reconcile = page === 1 || wasActive;
+  if (page === 1) db.prepare('DELETE FROM full_seen WHERE lib_type=?').run(lib.type);
+  metaSet('full_scan_active_' + lib.type, '1');
   const t0 = Date.now();
+  let sawData = false, emptySeen = false;
   console.log(`[sync] full ${lib.name} (t=${lib.type}) from page ${page}${pagecount !== Infinity ? '/' + pagecount : ''}`);
   while (page <= pagecount) {
     const batch = [];
@@ -778,7 +1081,8 @@ async function syncLibFull(lib) {
     const datas = await Promise.all(batch.map(pg => czzy({ ac: 'videolist', t: lib.type, pg }, 0)));
     for (const data of datas) {
       pagecount = Number(data.pagecount || pagecount);
-      addStats(stats, upsertPage(data.list, 'source'));
+      if (data.list.length) sawData = true; else emptySeen = true;
+      addStats(stats, upsertPage(data.list, 'source', reconcile ? lib.type : null));
       stats.pages++;
     }
     page += batch.length;
@@ -789,34 +1093,57 @@ async function syncLibFull(lib) {
       console.log(`[sync] full ${lib.name} page ${Math.min(page - 1, pagecount)}/${pagecount} added=${stats.added} updated=${stats.updated} ${Math.round((Date.now() - t0) / 1000)}s`);
     if (datas.some(d => !d.list.length)) break;
   }
-  metaSet('full_done_' + lib.type, '1');
-  metaSet('full_next_page_' + lib.type, 1);
-  const wm = db.prepare('SELECT MAX(vod_time) w FROM items WHERE type_id_1=?').get(lib.type).w;
-  if (wm) metaSet('watermark_' + lib.type, wm);
-  console.log(`[sync] full ${lib.name} done: pages=${stats.pages} added=${stats.added} updated=${stats.updated} total=${libCount(lib.type)} ${Math.round((Date.now() - t0) / 1000)}s`);
+  const finished = page > pagecount || (emptySeen && pagecount === Infinity);
+  if (finished && reconcile && sawData) {
+    stats.deleted = deleteMissingForLib(lib.type);
+    if (stats.deleted) console.log(`[sync] full ${lib.name} reconciled deletions: ${stats.deleted}`);
+  }
+  if (finished) {
+    metaSet('full_done_' + lib.type, '1');
+    metaSet('full_next_page_' + lib.type, 1);
+    metaSet('full_scan_active_' + lib.type, '0');
+    db.prepare('DELETE FROM full_seen WHERE lib_type=?').run(lib.type);
+    const wm = db.prepare('SELECT MAX(vod_time) w FROM items WHERE type_id_1=?').get(lib.type).w;
+    if (wm) metaSet('watermark_' + lib.type, wm);
+    // 全量扫描结束后清掉旧的增量续跑状态
+    metaDel('inc_resume_page_' + lib.type); metaDel('inc_resume_cutoff_' + lib.type); metaDel('inc_resume_max_' + lib.type);
+  }
+  console.log(`[sync] full ${lib.name} ${finished ? 'done' : 'paused'}: pages=${stats.pages} added=${stats.added} updated=${stats.updated} deleted=${stats.deleted} total=${libCount(lib.type)} ${Math.round((Date.now() - t0) / 1000)}s`);
   return stats;
 }
 async function syncLibIncremental(lib) {
   const stats = { added: 0, updated: 0, unchanged: 0, pages: 0 };
   const watermark = metaGet('watermark_' + lib.type) || '';
-  // stop once a page's oldest item is at/before watermark-overlap:
-  // everything beyond was already synced; overlap re-checks recent
-  // updates whose vod_time ties/skews around the watermark.
-  const cutoffMs = watermark ? Date.parse(watermark.replace(' ', 'T')) - SYNC_OVERLAP_MIN * 60000 : 0;
-  let newWatermark = watermark;
-  for (let pg = 1; pg <= SYNC_MAX_PAGES; pg++) {
+  const resumePage = Number(metaGet('inc_resume_page_' + lib.type) || 0);
+  // 超页数上限时保存续跑页码/截止时间/本轮见过的最新 vod_time，下一轮从断点继续，水位线只在追平后推进。
+  const baseCutoff = watermark ? Date.parse(watermark.replace(' ', 'T')) - SYNC_OVERLAP_MIN * 60000 : 0;
+  const cutoffMs = resumePage > 0 ? Number(metaGet('inc_resume_cutoff_' + lib.type) || 0) : baseCutoff;
+  let maxSeen = metaGet('inc_resume_max_' + lib.type) || watermark;
+  let pg = resumePage > 0 ? resumePage : 1;
+  let fetched = 0, hitCap = false;
+  while (fetched < SYNC_MAX_PAGES) {
     const data = await czzy({ ac: 'videolist', t: lib.type, pg }, 0);
     if (!data.list.length) break;
     addStats(stats, upsertPage(data.list, 'now'));
-    stats.pages++;
-    for (const v of data.list) if (String(v.vod_time || '') > newWatermark) newWatermark = String(v.vod_time);
+    stats.pages++; fetched++;
+    for (const v of data.list) if (String(v.vod_time || '') > maxSeen) maxSeen = String(v.vod_time);
     const oldest = data.list[data.list.length - 1].vod_time;
-    if (cutoffMs && Date.parse(String(oldest).replace(' ', 'T')) <= cutoffMs) break;
-    if (pg >= Number(data.pagecount || 1)) break;
-    if (pg === SYNC_MAX_PAGES) console.log(`[sync] incremental ${lib.name} hit SYNC_MAX_PAGES=${SYNC_MAX_PAGES}, remainder next round`);
+    const oldestMs = Date.parse(String(oldest).replace(' ', 'T'));
+    const pageCount = Number(data.pagecount || 1);
+    if ((cutoffMs && oldestMs <= cutoffMs) || pg >= pageCount) break;
+    if (fetched >= SYNC_MAX_PAGES) { hitCap = true; break; }
+    pg++;
   }
-  if (newWatermark) metaSet('watermark_' + lib.type, newWatermark);
-  console.log(`[sync] incremental ${lib.name}: pages=${stats.pages} added=${stats.added} updated=${stats.updated} watermark=${newWatermark}`);
+  if (hitCap) {
+    metaSet('inc_resume_page_' + lib.type, pg + 1);
+    metaSet('inc_resume_cutoff_' + lib.type, cutoffMs);
+    metaSet('inc_resume_max_' + lib.type, maxSeen || watermark);
+    console.log(`[sync] incremental ${lib.name} hit SYNC_MAX_PAGES=${SYNC_MAX_PAGES}, resume page ${pg + 1} next round`);
+  } else {
+    if (maxSeen) metaSet('watermark_' + lib.type, maxSeen);
+    metaDel('inc_resume_page_' + lib.type); metaDel('inc_resume_cutoff_' + lib.type); metaDel('inc_resume_max_' + lib.type);
+    console.log(`[sync] incremental ${lib.name}: pages=${stats.pages} added=${stats.added} updated=${stats.updated} watermark=${maxSeen}`);
+  }
   return stats;
 }
 async function runSync(reason) {
@@ -863,12 +1190,33 @@ function syncStatus() {
 }
 
 /* local queries */
-function queryLocal({ libType, genreType, search, year, types, filters = [], uid, start, limit }) {
+function orderClause(sortBy, sortOrder) {
+  const raw = String(sortBy || '').split(',')[0].trim().toLowerCase().replace(/[^a-z]/g, '');
+  const order = /^asc/i.test(String(sortOrder || '')) ? 'ASC' : 'DESC';
+  switch (raw) {
+    case 'sortname': case 'name': return `name COLLATE NOCASE ${order}, vod_id ${order}`;
+    case 'datecreated': return `first_seen_at ${order}, vod_id ${order}`;
+    case 'communityrating': case 'score': return `COALESCE(score, 0) ${order}, vod_id DESC`;
+    case 'productionyear': case 'year': return `COALESCE(year, 0) ${order}, vod_id DESC`;
+    case 'premieredate': case 'datemodified': return `vod_time ${order}, vod_id DESC`;
+    case 'random': return 'RANDOM()';
+    default: return 'vod_time DESC, vod_id DESC';
+  }
+}
+function queryLocal({ libType, genreType, search, year, types, filters = [], uid, start, limit, sortBy, sortOrder }) {
   const where = [], args = [];
   if (libType) { where.push('type_id_1=?'); args.push(libType); }
   if (genreType) { where.push('type_id=?'); args.push(genreType); }
-  if (search) { where.push('(name LIKE ? ESCAPE \'\\\' OR sub LIKE ? ESCAPE \'\\\')');
-    const like = '%' + search.replace(/[%_\\]/g, '\\$&') + '%'; args.push(like, like); }
+  if (search) {
+    const term = String(search).trim();
+    if (ftsEnabled && Array.from(term).length >= 3) {
+      where.push('vod_id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)');
+      args.push('"' + term.replace(/"/g, '""') + '"');
+    } else {
+      where.push('(name LIKE ? ESCAPE \'\\\' OR sub LIKE ? ESCAPE \'\\\')');
+      const like = '%' + term.replace(/[%_\\]/g, '\\$&') + '%'; args.push(like, like);
+    }
+  }
   if (year) { where.push('year=?'); args.push(Number(year)); }
   if (types && types.length === 1 && types[0] === 'Movie') where.push('type_id_1=1');
   if (types && types.length === 1 && types[0] === 'Series') where.push('type_id_1<>1');
@@ -901,7 +1249,7 @@ function queryLocal({ libType, genreType, search, year, types, filters = [], uid
   const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
   const total = localCount(clause, args);
   const rows = db.prepare(`SELECT json, first_seen_at FROM items ${clause}
-    ORDER BY vod_time DESC, vod_id DESC LIMIT ? OFFSET ?`).all(...args, limit, start);
+    ORDER BY ${orderClause(sortBy, sortOrder)} LIMIT ? OFFSET ?`).all(...args, limit, start);
   return { list: rows.map(rowToVod), total };
 }
 function latestLocal(libType, limit) {
@@ -1170,18 +1518,25 @@ function vodItem(vod, uid) {
   }
   return item;
 }
+function tmdbSeasonFor(vod) {
+  const mapped = tmdbMap.get(Number(vod.vod_id));
+  const s = mapped && mapped.mediaType === 'tv' ? Number(mapped.season || 0) : 0;
+  return s > 0 ? s : 1;
+}
 function seasonItem(vod, uid) {
   const id = 'czzy-season-' + vod.vod_id;
-  return { ...baseItem(vod), Id: id, Name: '第 1 季', Type: 'Season', MediaType: 'Video', IsFolder: true,
-    IndexNumber: 1, ParentId: 'czzy-vod-' + vod.vod_id, SeriesId: 'czzy-vod-' + vod.vod_id,
+  const season = tmdbSeasonFor(vod);
+  return { ...baseItem(vod), Id: id, Name: '第 ' + season + ' 季', Type: 'Season', MediaType: 'Video', IsFolder: true,
+    IndexNumber: season, ParentId: 'czzy-vod-' + vod.vod_id, SeriesId: 'czzy-vod-' + vod.vod_id,
     SeriesName: clean(vod.vod_name), ChildCount: epCount(vod), UserData: ud(id, uid) };
 }
 function episodeItem(vod, ep, uid) {
   const id = 'czzy-ep-' + vod.vod_id + '-' + ep.index;
   const sources = mediaSources(id, ep);
+  const season = tmdbSeasonFor(vod);
   return { ...baseItem(vod), Id: id, Name: ep.label, Type: 'Episode', MediaType: 'Video',
-    IndexNumber: ep.number, ParentIndexNumber: 1,
-    ParentId: 'czzy-season-' + vod.vod_id, SeasonId: 'czzy-season-' + vod.vod_id, SeasonName: '第 1 季',
+    IndexNumber: ep.number, ParentIndexNumber: season,
+    ParentId: 'czzy-season-' + vod.vod_id, SeasonId: 'czzy-season-' + vod.vod_id, SeasonName: '第 ' + season + ' 季',
     SeriesId: 'czzy-vod-' + vod.vod_id, SeriesName: clean(vod.vod_name),
     SeriesPrimaryImageTag: imageTags(vod).Primary, UserData: ud(id, uid),
     RunTimeTicks: storedRuntime(uid, id),
@@ -1212,6 +1567,99 @@ function send(res, status, body, type) {
   res.writeHead(status, { 'Content-Type': type || 'application/json; charset=utf-8', 'Content-Length': buf.length });
   res.end(buf);
 }
+function isPrivateIp(ip) {
+  const raw = String(ip || '').trim().toLowerCase();
+  const v6 = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  if (net.isIPv4(v6)) {
+    const p = v6.split('.').map(Number);
+    if (p.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return true;
+    if (p[0] >= 224) return true;
+    return false;
+  }
+  if (!net.isIPv6(v6)) return true;
+  if (v6 === '::' || v6 === '::1') return true;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(v6);
+  if (mapped) return isPrivateIp(mapped[1]);
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v6);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16), lo = parseInt(mappedHex[2], 16);
+    return isPrivateIp([hi >> 8, hi & 255, lo >> 8, lo & 255].join('.'));
+  }
+  if (v6.startsWith('fc') || v6.startsWith('fd') || v6.startsWith('fe8') || v6.startsWith('fe9') ||
+      v6.startsWith('fea') || v6.startsWith('feb') || v6.startsWith('ff')) return true;
+  return false;
+}
+function pinnedRequest(u, ip, family, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request({
+      protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search, method: 'GET',
+      headers: { 'User-Agent': UA, Referer: SITE_REFERER, Accept: 'image/avif,image/webp,image/*,*/*;q=0.8' },
+      lookup: (hostname, opts, cb) => cb(null, ip, family),
+      timeout: timeoutMs,
+      servername: u.protocol === 'https:' ? u.hostname : undefined,
+    }, res => resolve({ req, res }));
+    req.on('timeout', () => req.destroy(new Error('图片请求超时')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+async function safeImageFetch(rawUrl) {
+  let current = String(rawUrl || '').trim();
+  if (current.startsWith('//')) current = 'https:' + current;
+  for (let redirects = 0; redirects <= 3; redirects++) {
+    let u;
+    try { u = new URL(current); } catch { throw new Error('图片地址无效'); }
+    if (!/^https?:$/.test(u.protocol)) throw new Error('图片地址协议不允许');
+    if (u.username || u.password) throw new Error('图片地址不允许携带认证信息');
+    if (u.port && u.port !== '80' && u.port !== '443') throw new Error('图片地址端口不允许');
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) throw new Error('图片地址主机不允许');
+    let addrs;
+    if (net.isIP(host)) addrs = [{ address: host, family: net.isIPv6(host) ? 6 : 4 }];
+    else {
+      try { addrs = await Promise.race([
+        dns.promises.lookup(host, { all: true, verbatim: true }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('DNS 解析超时')), 4000)),
+      ]); } catch { throw new Error('图片域名解析失败'); }
+    }
+    if (!Array.isArray(addrs) || !addrs.length) throw new Error('图片域名无解析结果');
+    if (addrs.some(a => isPrivateIp(a.address))) throw new Error('图片地址指向内网或保留地址');
+    const picked = addrs[0];
+    const { req, res } = await pinnedRequest(u, picked.address, picked.family, IMAGE_TIMEOUT_MS);
+    const status = Number(res.statusCode || 0);
+    if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+      res.resume();
+      current = new URL(String(res.headers.location), u).toString();
+      continue;
+    }
+    if (status !== 200) { res.resume(); throw new Error('图片上游 HTTP ' + status); }
+    const ctype = String(res.headers['content-type'] || '').toLowerCase();
+    if (!ctype.startsWith('image/')) { res.resume(); throw new Error('上游返回的不是图片'); }
+    const clen = Number(res.headers['content-length'] || 0);
+    if (clen > IMAGE_MAX_BYTES) { res.destroy(); throw new Error('图片超过大小上限'); }
+    const chunks = []; let total = 0;
+    await new Promise((resolve, reject) => {
+      res.on('data', c => {
+        total += c.length;
+        if (total > IMAGE_MAX_BYTES) { res.destroy(); reject(new Error('图片超过大小上限')); return; }
+        chunks.push(c);
+      });
+      res.on('end', resolve);
+      res.on('error', reject);
+      res.on('aborted', () => reject(new Error('图片传输中断')));
+    });
+    return { buf: Buffer.concat(chunks), contentType: ctype || 'image/jpeg' };
+  }
+  throw new Error('图片重定向次数过多');
+}
 function readBody(req) {
   return new Promise(resolve => {
     const chunks = []; let size = 0;
@@ -1230,6 +1678,37 @@ function authedUser(req, url) {
   const m = /Token="([^"]+)"/.exec(auth);
   const token = url.searchParams.get('api_key') || h['x-emby-token'] || h['x-mediabrowser-token'] || (m && m[1]);
   return userByToken(token);
+}
+function detectUpdatePlan() {
+  const envMode = String(process.env.FAKEMBY_DEPLOY_MODE || '').trim().toLowerCase();
+  const service = SERVICE_NAME;
+  const isDocker = envMode === 'docker' || fs.existsSync('/.dockerenv') || (() => {
+    try { return /docker|kubepods|containerd/i.test(fs.readFileSync('/proc/1/cgroup', 'utf8')); } catch { return false; }
+  })();
+  if (isDocker) {
+    return process.pid === 1
+      ? { mode: 'docker-legacy', launchStyle: 'detached' }
+      : { mode: 'docker', launchStyle: 'detached' };
+  }
+  const systemd = fs.existsSync('/run/systemd/system') && spawnSync('systemctl', ['--version'], { timeout: 3000 }).status === 0;
+  if (systemd && envMode !== 'direct') {
+    const r = spawnSync('systemctl', ['show', service, '--property=MainPID', '--value'], { timeout: 5000, encoding: 'utf8' });
+    const mainPid = Number(String(r.stdout || '').trim()) || 0;
+    if (r.status === 0 && mainPid === process.pid) {
+      if ((process.getuid && process.getuid() === 0) || envMode === 'systemd') {
+        return { mode: 'systemd-root', launchStyle: 'systemd-run' };
+      }
+      const km = spawnSync('systemctl', ['show', service, '--property=KillMode', '--value'], { timeout: 5000, encoding: 'utf8' });
+      if (String(km.stdout || '').trim() === 'process') return { mode: 'systemd-user', launchStyle: 'detached' };
+      return { error: '当前 systemd 服务未配置 KillMode=process，在线更新无法安全脱离旧进程；请用新版 install.sh 升级一次服务配置后再使用面板更新' };
+    }
+  }
+  let cg = '';
+  try { cg = fs.readFileSync('/proc/self/cgroup', 'utf8'); } catch {}
+  if (/\.service|\.scope/.test(cg) && envMode !== 'direct') {
+    return { error: '当前进程运行在受管理的 systemd 服务中，但没有匹配到 ' + service + ' 服务（可用 FAKEMBY_SERVICE 指定服务名）；未修改任何文件' };
+  }
+  return { mode: 'direct', launchStyle: 'detached' };
 }
 /* panel session: HMAC cookie, 7 days */
 function panelSessionToken(exp) {
@@ -1250,7 +1729,7 @@ const userObj = (u) => ({ Name: u.username, ServerId: SERVER_ID, Id: u.id, HasPa
     GroupedFolders: [], SubtitleMode: 'Default', DisplayCollectionsView: false, EnableLocalPassword: false,
     OrderedViews: [], LatestItemsExcludes: [], MyMediaExcludes: [], HidePlayedInLatest: true,
     RememberAudioSelections: true, RememberSubtitleSelections: true, EnableNextEpisodeAutoPlay: true },
-  Policy: { IsAdministrator: true, IsHidden: false, IsDisabled: false, BlockedTags: [], EnableUserPreferenceAccess: true,
+  Policy: { IsAdministrator: false, IsHidden: false, IsDisabled: false, BlockedTags: [], EnableUserPreferenceAccess: true,
     AccessSchedules: [], BlockUnratedItems: [], EnableRemoteControlOfOtherUsers: false, EnableSharedDeviceControl: false,
     EnableRemoteAccess: true, EnableLiveTvManagement: false, EnableLiveTvAccess: false, EnableMediaPlayback: true,
     EnableAudioPlaybackTranscoding: true, EnableVideoPlaybackTranscoding: true, EnablePlaybackRemuxing: true,
@@ -1260,7 +1739,7 @@ const userObj = (u) => ({ Name: u.username, ServerId: SERVER_ID, Id: u.id, HasPa
     LoginAttemptsBeforeLockout: -1, MaxActiveSessions: 0, EnablePublicSharing: true, BlockedMediaFolders: [],
     BlockedChannels: [], RemoteClientBitrateLimit: 0, AuthenticationProviderId: '', PasswordResetProviderId: '',
     SyncPlayAccess: 'CreateAndJoinGroups' } });
-const systemInfo = () => ({ LocalAddress: '', ServerName: SERVER_NAME, Version: '4.8.11.0',
+const systemInfo = () => ({ LocalAddress: '', ServerName: SERVER_NAME, Version: '4.8.11.0', FakembyVersion: SERVER_VERSION,
   ProductName: 'Emby Server', OperatingSystem: 'Linux', Id: SERVER_ID,
   HasPendingRestart: false, IsShuttingDown: false, SupportsLibraryMonitor: false,
   WebSocketPortNumber: PORT, CompletedInstallations: [], CanSelfRestart: false, CanSelfUpdate: false,
@@ -1285,20 +1764,80 @@ async function resolvePlayable(id, force = false, uid) {
   }
   throw Object.assign(new Error('not playable'), { status: 404 });
 }
-function mediaSources(itemId, ep) {
-  return ep.sources.map((s, i) => ({
-    Id: itemId + '-src-' + i, Name: s.name, ItemId: itemId,
-    Protocol: 'Http', Type: 'Default', Container: 'm3u8', IsRemote: true,
-    Path: s.url, DirectStreamUrl: s.url, AddApiKeyToDirectStreamUrl: false,
-    SupportsDirectPlay: true, SupportsDirectStream: true, SupportsTranscoding: false,
-    IsInfiniteStream: false, RequiresOpening: false, RequiresClosing: false,
-    RequiresLooping: false, SupportsProbing: false, VideoType: 'VideoFile',
-    MediaStreams: [
-      { Index: 0, Type: 'Video', Codec: 'h264', IsDefault: true, IsExternal: false },
-      { Index: 1, Type: 'Audio', Codec: 'aac', IsDefault: true, IsExternal: false },
-    ],
-    DefaultAudioStreamIndex: 1, Formats: [],
-  }));
+const hlsProbeCache = new Map();
+function normalizeCodec(raw) {
+  const c = String(raw || '').toLowerCase();
+  if (!c) return '';
+  if (c.startsWith('avc1') || c === 'avc') return 'h264';
+  if (c.startsWith('hvc1') || c.startsWith('hev1') || c.startsWith('hevc')) return 'hevc';
+  if (c.startsWith('mp4a')) return 'aac';
+  if (c.startsWith('ac-3') || c === 'ac3') return 'ac3';
+  if (c.startsWith('ec-3') || c === 'eac3') return 'eac3';
+  return c.split('.')[0];
+}
+async function probeHls(url) {
+  const key = String(url || '');
+  if (!/^https?:\/\//.test(key)) return null;
+  const hit = hlsProbeCache.get(key);
+  if (hit && Date.now() - hit.at < 30 * 60000) return hit.data;
+  try {
+    const res = await fetch(key, { headers: { 'User-Agent': UA, Referer: SITE_REFERER },
+      signal: AbortSignal.timeout(4000), redirect: 'follow' });
+    if (!res.ok) return null;
+    const reader = res.body.getReader();
+    let text = '', total = 0;
+    while (total < 65536) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.length;
+      text += Buffer.from(value).toString('utf8');
+      if (text.includes('#EXT-X-ENDLIST') || text.includes('#EXTINF')) break;
+    }
+    try { await reader.cancel(); } catch {}
+    let width = 0, height = 0, bandwidth = 0, codecs = '';
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+      const resM = /RESOLUTION=(\d+)x(\d+)/i.exec(line);
+      const bwM = /BANDWIDTH=(\d+)/i.exec(line);
+      const coM = /CODECS="([^"]+)"/i.exec(line);
+      const bw = bwM ? Number(bwM[1]) : 0;
+      if (bw >= bandwidth) {
+        bandwidth = bw;
+        if (resM) { width = Number(resM[1]); height = Number(resM[2]); }
+        if (coM) codecs = coM[1];
+      }
+    }
+    const codecList = codecs ? codecs.split(',').map(x => x.trim()).filter(Boolean) : [];
+    const videoCodec = normalizeCodec(codecList.find(c => /^(avc|hvc|hev|vp0?9|av01)/i.test(c)));
+    const audioCodec = normalizeCodec(codecList.find(c => /^(mp4a|ac-3|ec-3|opus|mp3)/i.test(c)));
+    const data = (width || height || bandwidth || videoCodec) ? { width: width || undefined, height: height || undefined,
+      bandwidth: bandwidth || undefined, videoCodec: videoCodec || undefined, audioCodec: audioCodec || undefined } : null;
+    if (hlsProbeCache.size > 400) hlsProbeCache.clear();
+    hlsProbeCache.set(key, { at: Date.now(), data });
+    return data;
+  } catch { return null; }
+}
+function mediaSources(itemId, ep, probes = []) {
+  return ep.sources.map((s, i) => {
+    const p = probes[i] || (hlsProbeCache.get(s.url) || {}).data || null;
+    const streams = [
+      { Index: 0, Type: 'Video', Codec: (p && p.videoCodec) || 'h264', IsDefault: true, IsExternal: false,
+        Width: p && p.width, Height: p && p.height, BitRate: p && p.bandwidth,
+        DisplayTitle: p && p.width && p.height ? p.width + 'x' + p.height : '视频' },
+      { Index: 1, Type: 'Audio', Codec: (p && p.audioCodec) || 'aac', IsDefault: true, IsExternal: false,
+        DisplayTitle: '音频' },
+    ];
+    return {
+      Id: itemId + '-src-' + i, Name: s.name, ItemId: itemId,
+      Protocol: 'Http', Type: 'Default', Container: 'm3u8', IsRemote: true,
+      Path: s.url, DirectStreamUrl: s.url, AddApiKeyToDirectStreamUrl: false,
+      SupportsDirectPlay: true, SupportsDirectStream: true, SupportsTranscoding: false,
+      IsInfiniteStream: false, RequiresOpening: false, RequiresClosing: false,
+      RequiresLooping: false, SupportsProbing: true, VideoType: 'VideoFile',
+      Bitrate: p && p.bandwidth, MediaStreams: streams,
+      DefaultAudioStreamIndex: 1, Formats: [],
+    };
+  });
 }
 
 async function handleItems(url, uid) {
@@ -1352,7 +1891,8 @@ async function handleItems(url, uid) {
   const genreType = genreMatch ? Number(genreMatch[1]) : null;
   const localReady = localReadyFor({ libType, genreType });
   if (localReady) {
-    const { list, total } = queryLocal({ libType, genreType, search, year, types, filters, uid, start, limit });
+    const { list, total } = queryLocal({ libType, genreType, search, year, types, filters, uid, start, limit,
+      sortBy: q.get('SortBy') || '', sortOrder: q.get('SortOrder') || '' });
     return queryResult(list.map(v => vodItem(v, uid)), total, start);
   }
   let fields;
@@ -1522,6 +2062,28 @@ input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
 .modal-card .field{margin-top:16px}.modal-card .field[hidden]{display:none}
 .modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:18px}
 .modal-actions .btn,.modal-actions .ghost,.modal-actions .danger{min-height:38px}
+.upd-top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px;min-width:0}
+.upd-ver{color:var(--sub);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.upd-ver b{color:var(--txt);font-variant-numeric:tabular-nums}
+.upd-bar{position:relative;height:10px;margin-top:12px;border-radius:99px;background:var(--panel2);border:1px solid var(--hair);overflow:hidden}
+.upd-bar i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,var(--acc),var(--violet));transition:width .45s cubic-bezier(.2,.7,.2,1);position:relative;overflow:hidden}
+.upd-bar.running i::after{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 20%,rgba(255,255,255,.35) 45%,transparent 70%);animation:updShine 1.25s linear infinite}
+.upd-bar.ok i{background:linear-gradient(90deg,#22c55e,var(--ok))}
+.upd-bar.err i{background:linear-gradient(90deg,#f43f5e,var(--err))}
+@keyframes updShine{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+.upd-status{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:9px;color:var(--sub);font-size:12px;line-height:1.5;min-width:0}
+.upd-status .upd-msg{display:flex;align-items:center;gap:7px;min-width:0;overflow-wrap:anywhere}
+.upd-status .upd-pct{flex:none;font-weight:700;color:var(--txt);font-variant-numeric:tabular-nums}
+.upd-mini-spin{width:13px;height:13px;flex:none;border:2px solid var(--hair2);border-top-color:var(--acc);border-radius:50%;animation:spin .8s linear infinite}
+.upd-log{margin-top:10px;padding:10px 11px;max-height:150px;overflow:auto;border:1px solid var(--hair);border-radius:10px;background:#0b0d13;color:var(--sub);font:11.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+.upd-log[hidden]{display:none}
+.upd-changelog{margin-top:10px;border:1px solid var(--hair);border-radius:10px;background:rgba(255,255,255,.015)}
+.upd-changelog summary{cursor:pointer;padding:9px 11px;color:var(--sub);font-size:12px;font-weight:600}
+.upd-changelog pre{margin:0;padding:0 11px 11px;color:var(--dim);font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto}
+.device-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 0;border-bottom:1px solid var(--hair)}
+.device-row:last-child{border-bottom:0}
+.device-main{min-width:0}.device-name{font-size:13px;font-weight:650;overflow-wrap:anywhere}.device-meta{margin-top:3px;color:var(--dim);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+.device-actions{display:flex;gap:7px;flex:none;flex-wrap:wrap;justify-content:flex-end}
 .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(10px);z-index:110;padding:10px 16px;border-radius:10px;background:var(--panel2);border:1px solid var(--hair2);color:var(--txt);font-size:12.5px;box-shadow:var(--sh-lg);opacity:0;pointer-events:none;transition:.2s}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .toast.ok{border-color:rgba(52,211,153,.35)}
@@ -1539,6 +2101,7 @@ input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
 .tmdb-bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,var(--acc),var(--violet));transition:width .3s}
 .tmdb-state{display:flex;align-items:center;justify-content:space-between;gap:9px;margin-top:12px;color:var(--dim);font-size:11.5px;min-width:0}
 .tmdb-state span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.upd-actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}.upd-actions .btn,.upd-actions .ghost{flex:1;min-width:120px}
 .tmdb-actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}.tmdb-actions .btn,.tmdb-actions .ghost,.tmdb-actions .danger{flex:1;min-width:120px}
 .tmdb-search{display:flex;align-items:flex-end;gap:9px;margin-top:16px;padding-top:14px;border-top:1px solid var(--hair)}
 .tmdb-results{margin-top:10px}.tmdb-result{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 3px;border-bottom:1px solid var(--hair);min-width:0}
@@ -1559,6 +2122,8 @@ input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
   .tmdb-switch-row{padding:11px}.tmdb-actions .btn,.tmdb-actions .ghost,.tmdb-actions .danger{min-width:0;flex:1}
   .tmdb-search{flex-direction:column;align-items:stretch}.tmdb-search .btn{width:100%}
   .tmdb-result{align-items:flex-start;flex-direction:column;gap:8px}.tmdb-result-actions{width:100%}.tmdb-result-actions .sm{flex:1}
+  .upd-actions .btn,.upd-actions .ghost{flex:1}
+  .device-row{align-items:flex-start;flex-direction:column}.device-actions{width:100%;justify-content:flex-start}
 }
 @media(max-width:380px){.brand-mark{width:30px;height:30px}.brand-sub{display:none}.stat{padding:12px}.stat-value{font-size:19px}.page-head h1{font-size:21px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
@@ -1618,14 +2183,16 @@ function tmdbCard(t){
   var fullLabel=running?'全量匹配中':(done?'全量已完成':(started?'全量已暂停':'全量未开始'));
   var fullDetail=running?('已处理 '+fmt(full.processed||0)+(fullTotal?' / '+fmt(fullTotal):'')):(done?'新入库和旧库都已跑过一遍':(started?'上次中断在全量游标处':'开启后从新入库倒序开始'));
   var startLabel=running?'匹配中…':(done?'重新全量':(started?'继续全量':'开始全量'));
-  var err=full.error||inc.error||'';
+  var failed=Number(t.failedCount||0),retry=t.retry||{},retryRunning=!!retry.running;
+  var err=full.error||inc.error||retry.error||'';
   return '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.tmdb+'</span><div><h2>TMDB 聚合匹配</h2><p class="card-sub">为电影、连续剧、动漫、综艺写入 TMDB ID，Forward / Rex 才能按作品聚合</p></div></div><span class="tag '+tagClass+'">'+tag+'</span></div>'+
     '<label class="tmdb-switch-row"><span class="tmdb-switch-copy"><b>开启 TMDB 聚合匹配</b><small>关闭后不再向播放器输出 Tmdb，但已保存的匹配不会删除</small></span><input id="tmdbToggle" type="checkbox" '+(enabled?'checked':'')+' onchange="toggleTmdb(this.checked)"><span class="tmdb-switch"></span></label>'+
     '<form class="setting-row" onsubmit="saveTmdbKey(event)"><label class="field"><span>TMDB API Key</span><input id="tmdbKey" type="password" autocomplete="off" placeholder="'+(keySet?'已配置，留空不修改':'填写 v3 API Key 或 v4 Read Token')+'"></label><button class="btn" id="tmdbKeyBtn" type="submit">保存 Key</button></form>'+
-    '<p class="hint">Key 只保存在本机 SQLite，面板不会回显。第一次开启会自动跑一遍全量；之后只补新增条目。全量按新入库倒序，随时可停，不影响增量。</p>'+
+    '<p class="hint">Key 加密保存在本机 SQLite（也可用 TMDB_API_KEY 环境变量注入），面板不会回显。第一次开启会自动跑一遍全量；之后只补新增条目。全量按新入库倒序，随时可停，不影响增量；没匹配上或请求失败的条目会记录，可单独重试。</p>'+
     '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已匹配 <b>'+fmt(matched)+'</b> / '+fmt(eligible)+' 条</span><span>'+pct+'%</span></div><div class="tmdb-bar"><i style="width:'+pct+'%"></i></div></div>'+
     '<div class="tmdb-state"><span>'+fullLabel+' · '+fullDetail+'</span><span>'+(running&&full.current?'正在：'+esc(full.current):'')+'</span></div>'+
-    '<div class="tmdb-actions"><button class="btn" type="button" onclick="startTmdbFull()" '+(running||!enabled?'disabled':'')+'>'+startLabel+'</button><button class="ghost" type="button" onclick="stopTmdbFull()" '+(running?'':'disabled')+'>停止全量</button><button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
+    '<div class="tmdb-actions"><button class="btn" type="button" onclick="startTmdbFull()" '+(running||!enabled?'disabled':'')+'>'+startLabel+'</button><button class="ghost" type="button" onclick="stopTmdbFull()" '+(running?'':'disabled')+'>停止全量</button><button class="ghost" type="button" onclick="retryTmdbFailed()" '+(retryRunning||!enabled||!keySet||failed<=0?'disabled':'')+'>'+(retryRunning?'重试中 '+fmt(retry.processed||0)+'/'+fmt(retry.total||failed):'重试失败项 '+fmt(failed))+'</button>'+(retryRunning?'<button class="ghost" type="button" onclick="stopTmdbRetry()">停止重试</button>':'')+'<button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
+    (failed>0||retryRunning?'<div class="tmdb-state"><span>待重试 <b>'+fmt(failed)+'</b> 条'+(retryRunning?' · 重试已处理 '+fmt(retry.processed||0)+'，成功 '+fmt(retry.matched||0):'')+'</span><span>'+(retry.current?'正在：'+esc(retry.current):'')+'</span></div>':'')+
     (err?'<p class="form-msg err">'+esc(err)+'</p>':'')+
     '<form class="tmdb-search" onsubmit="searchTmdb(event)"><label class="field"><span>搜索本地库并单独匹配</span><input id="tmdbSearch" value="'+esc(tmdbQuery)+'" placeholder="输入电影 / 剧集名称" autocomplete="off"></label><button class="btn" type="submit" id="tmdbSearchBtn">搜索</button></form>'+
     '<div class="tmdb-results" id="tmdbResults"></div>'+
@@ -1666,6 +2233,14 @@ async function toggleTmdb(checked){
   var key=input?input.value.trim():'';
   try{var body={enabled:!!checked};if(checked&&key)body.apiKey=key;await api('/panel/api/tmdb/config',{method:'POST',body:JSON.stringify(body)});await main();toast(checked?'TMDB 聚合匹配已开启':'TMDB 聚合匹配已关闭',checked?'ok':'');}
   catch(ex){toast(ex.message,'err');await main();}
+}
+async function retryTmdbFailed(){
+  try{await api('/panel/api/tmdb/failed/retry',{method:'POST',body:'{}'});toast('已开始重试失败条目','ok');await main();setTimeout(main,2500);}
+  catch(ex){toast(ex.message,'err');}
+}
+async function stopTmdbRetry(){
+  try{await api('/panel/api/tmdb/failed/stop',{method:'POST',body:'{}'});toast('已请求停止重试','ok');await main();}
+  catch(ex){toast(ex.message,'err');}
 }
 async function startTmdbFull(){
   var full=(state&&state.tmdb&&state.tmdb.full)||{};
@@ -1708,6 +2283,118 @@ async function clearTmdb(vodId,name){
   try{await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId),clear:true})});updateTmdbResult(vodId,null);await main();toast('已清除 TMDB 匹配','ok');}
   catch(ex){toast(ex.message,'err');}
 }
+var updState=null,updTimer=null,updPolling=false;
+function stopUpdTimer(){if(updTimer){clearInterval(updTimer);updTimer=null;}}
+function renderUpdateCard(u){
+  var box=document.getElementById('updateCardBody');if(!box)return;
+  u=u||{};updState=u;
+  var running=!!u.running,ok=u.ok,pct=Math.max(0,Math.min(100,Number(u.percent||0)));
+  var available=!!u.available&&!running;
+  var cls=running?'running':(ok===true?'ok':(ok===false?'err':''));
+  var tag=running?('更新中 '+pct+'%'):(ok===true?'已更新':(ok===false?(u.rolledBack?'已回滚':'更新失败'):(available?'有新版':(u.latest?'已是最新':'未检查'))));
+  var tagCls=running?'warn':(ok===true?'ok':(ok===false?'err':(available?'warn':'')));
+  var msg=u.message||(running?'正在更新…':(ok===true?'更新成功':(ok===false?'更新失败':'点击检查更新获取最新版本')));
+  var ver='当前版本 <b>v'+esc(u.current||state&&state.version||'--')+'</b>';
+  if(u.latest)ver+=' · 最新版本 <b>v'+esc(u.latest)+'</b>';
+  if(u.checkedAt)ver+=' · 检查于 '+esc(when(new Date(u.checkedAt).toISOString()));
+  if(u.checkError)ver+=' · <span style="color:var(--err)">检查失败：'+esc(u.checkError)+'</span>';
+  var logs=(u.log||[]).slice(-30);
+  var html='<div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>在线更新</h2><p class="card-sub">后台下载、校验、自动备份、重启与失败回滚；离开面板或锁屏也会继续</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
+    '<div class="upd-top"><div class="upd-ver">'+ver+'</div></div>'+
+    '<div class="upd-bar '+(cls||'')+'"><i style="width:'+(running||ok===true||ok===false?pct:0)+'%"></i></div>'+
+    '<div class="upd-status"><span class="upd-msg">'+(running?'<span class="upd-mini-spin"></span>':'')+esc(msg)+'</span><span class="upd-pct">'+(running||ok===true||ok===false?pct+'%':'')+'</span></div>'+
+    '<div class="upd-actions">'+
+      '<button class="ghost" id="updCheckBtn" type="button" onclick="checkUpdate()" '+(running?'disabled':'')+'>检查更新</button>'+
+      '<button class="btn" id="updStartBtn" type="button" onclick="startUpdate(false)" '+(running||!available?'disabled':'')+'>'+(running?'更新中…':'立即更新'+(u.latest?' v'+esc(u.latest):''))+'</button>'+
+      (!running&&u.latest&&!available?'<button class="ghost" type="button" onclick="startUpdate(true)">重装最新版</button>':'')+
+    '</div>'+
+    (u.changelog?'<details class="upd-changelog"><summary>查看更新日志</summary><pre>'+esc(u.changelog)+'</pre></details>':'')+
+    '<pre class="upd-log" id="updLog"'+(logs.length?'':' hidden')+'>'+esc(logs.join('\n'))+'</pre>'+
+    '<p class="hint">点「立即更新」后由独立后台进程执行，面板关闭、手机锁屏或切到后台都不会中断；再次打开面板会立即恢复实时进度。更新完成后面板自动刷新，失败会自动回滚到旧版本。</p>';
+  box.innerHTML=html;
+}
+async function pollUpdate(){
+  if(updPolling)return;updPolling=true;
+  try{
+    var u=await api('/panel/api/version');
+    if(state)state.update=u;renderUpdateCard(u);
+    if(u.running){try{localStorage.setItem('fakemby_update_pending','1');}catch(e){}}
+    else{
+      stopUpdTimer();try{localStorage.removeItem('fakemby_update_pending');}catch(e){}
+      if(u.ok===false)toast(u.message||'更新失败','err');
+    }
+  }catch(e){
+    if(updState&&updState.running)renderUpdateCard(Object.assign({},updState,{message:'服务正在重启，等待恢复后自动显示最新进度…'}));
+  }finally{updPolling=false;}
+}
+function ensureUpdatePoll(){
+  if(!updTimer)updTimer=setInterval(pollUpdate,1000);
+  pollUpdate();
+}
+async function checkUpdate(){
+  if(updState&&updState.running)return;
+  var btn=document.getElementById('updCheckBtn');
+  if(btn){btn.disabled=true;btn.innerHTML='<span class="upd-mini-spin"></span> 检查中…';}
+  try{
+    var u=await api('/panel/api/version?check=1');
+    if(state)state.update=u;renderUpdateCard(u);
+    toast(u.checkError?'检查失败：'+u.checkError:(u.available?'发现新版本 v'+u.latest:'已是最新版本'),u.checkError?'err':'ok');
+    if(u.running)ensureUpdatePoll();
+  }catch(e){toast(e.message||'检查失败','err');renderUpdateCard(updState||{});}
+}
+async function startUpdate(force){
+  if(updState&&updState.running)return;
+  if(!force){
+    var ok=await openModal({title:'在线更新 FAKEMBY？',desc:'将下载最新版本并在后台重启服务。更新期间面板和播放器会短暂断开；可以关闭页面或锁屏，回来后自动显示真实进度，失败会自动回滚。',okText:'开始更新'});
+    if(!ok)return;
+  }
+  try{localStorage.setItem('fakemby_update_pending','1');}catch(e){}
+  var btn=document.getElementById('updStartBtn');
+  if(btn){btn.disabled=true;btn.innerHTML='<span class="upd-mini-spin"></span> 启动中…';}
+  try{
+    var u=await api('/panel/api/update',{method:'POST',body:JSON.stringify({force:!!force})});
+    if(state)state.update=u;renderUpdateCard(u);ensureUpdatePoll();toast('已开始后台更新','ok');
+  }catch(e){
+    try{localStorage.removeItem('fakemby_update_pending');}catch(_){}
+    toast(e.message||'启动更新失败','err');renderUpdateCard(updState||{});
+  }
+}
+function autoCheckUpdate(){
+  if(updState&&updState.running)return;
+  var ts=Number(updState&&updState.checkedAt||0);
+  if(!updState||!ts||Date.now()-ts>6*3600000){
+    api('/panel/api/version?check=1').then(function(u){if(state)state.update=u;renderUpdateCard(u);if(u.running)ensureUpdatePoll();}).catch(function(){});
+  }
+}
+async function openDevices(userId,name){
+  try{
+    var d=await api('/panel/api/sessions');
+    var rows=(d.items||[]).filter(function(s){return s.userId===userId;});
+    document.getElementById('devicesTitle').textContent='登录设备 · '+(name||'');
+    document.getElementById('devicesBody').innerHTML=(rows.length?rows.map(function(s){
+      var meta=[s.client||'未知客户端',s.deviceName||'',s.ip||'',s.lastSeenAt?'最近活跃 '+when(new Date(s.lastSeenAt).toISOString()):'',s.expiresAt?'到期 '+when(new Date(s.expiresAt).toISOString()):''].filter(Boolean).join(' · ');
+      return '<div class="device-row"><div class="device-main"><div class="device-name">'+esc(s.deviceName||s.client||'未知设备')+'</div><div class="device-meta">'+esc(meta)+'</div></div><div class="device-actions"><button class="danger sm js-kick-one" type="button" data-id="'+esc(s.id)+'">踢下线</button></div></div>';
+    }).join(''):'<div class="empty">没有新版登录会话（旧版播放器凭证可通过下方“全部踢下线”失效）</div>')+
+      '<div class="modal-actions" style="justify-content:space-between"><button class="danger" type="button" id="devicesKickAll">全部踢下线</button><button class="ghost" type="button" id="devicesCloseBtn">关闭</button></div>';
+    document.getElementById('devicesMask').hidden=false;
+    document.querySelectorAll('.js-kick-one').forEach(function(btn){btn.addEventListener('click',async function(){
+      btn.disabled=true;
+      try{await api('/panel/api/sessions/'+encodeURIComponent(btn.dataset.id),{method:'DELETE'});toast('已踢下线','ok');openDevices(userId,name);main();}
+      catch(ex){toast(ex.message,'err');btn.disabled=false;}
+    });});
+    document.getElementById('devicesCloseBtn').onclick=function(){document.getElementById('devicesMask').hidden=true;};
+    document.getElementById('devicesKickAll').onclick=async function(){
+      if(!window.confirm('确定让「'+(name||'')+'」的所有设备（含旧版登录凭证）全部下线？'))return;
+      try{var r=await api('/panel/api/users/'+encodeURIComponent(userId)+'/sessions',{method:'DELETE'});document.getElementById('devicesMask').hidden=true;toast('已踢下线 '+(r.revoked||0)+' 个会话，旧凭证同时失效','ok');main();}
+      catch(ex){toast(ex.message,'err');}
+    };
+  }catch(ex){toast(ex.message,'err');}
+}
+document.addEventListener('visibilitychange',function(){
+  if(document.hidden)return;
+  var pending=false;try{pending=localStorage.getItem('fakemby_update_pending')==='1';}catch(e){}
+  if(pending||(updState&&updState.running))ensureUpdatePoll();
+});
 async function main(){
   var st;
   try{st=await api('/panel/api/status');}catch(e){return loginView(e.message==='请先登录面板'?'':(e.message||''));}
@@ -1723,7 +2410,7 @@ async function main(){
   }).join('');
   var users=(st.users||[]).map(function(u){
     var initial=(u.username||'?').slice(0,1).toUpperCase();
-    return '<div class="user-row"><div class="user-main"><span class="avatar">'+esc(initial)+'</span><div class="user-copy"><div class="user-name">'+esc(u.username)+'</div><div class="user-meta">创建于 '+esc(when(u.created_at))+'</div></div></div><div class="user-actions"><button class="ghost sm js-reset" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">改密码</button><button class="danger sm js-del" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">删除</button></div></div>';
+    return '<div class="user-row"><div class="user-main"><span class="avatar">'+esc(initial)+'</span><div class="user-copy"><div class="user-name">'+esc(u.username)+'</div><div class="user-meta">创建于 '+esc(when(u.created_at))+' · '+(Number(u.sessions||0)?fmt(u.sessions)+' 个活跃登录设备':'无新版登录会话')+'</div></div></div><div class="user-actions"><button class="ghost sm js-devices" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">设备</button><button class="ghost sm js-reset" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">改密码</button><button class="danger sm js-del" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">删除</button></div></div>';
   }).join('');
   var statCards=
     statCard('本地条目',total,'已入库元数据','')+
@@ -1733,6 +2420,7 @@ async function main(){
   app.innerHTML='<header class="topbar"><div class="brand"><span class="brand-mark">'+ICO.play+'</span><span class="brand-copy"><span class="brand-title">FAKEMBY</span><span class="brand-sub">EMBY GATEWAY</span></span></div><span class="spacer"></span><span class="conn'+(running?' warn':'')+'"><i></i>'+(running?'同步中':'运行中')+'</span><button class="icon-btn" type="button" onclick="logout()" aria-label="退出面板" title="退出面板">'+ICO.logout+'</button></header>'+
   '<main class="content"><div class="page-head"><div><h1>管理面板</h1><p>同步、账号与播放器设置</p></div><button class="ghost js-sync" type="button" onclick="runSync()">'+ICO.sync+' 立即同步</button></div>'+
   '<section class="stats">'+statCards+'</section>'+
+  '<section class="card" id="updateCard"><div id="updateCardBody"></div></section>'+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>同步状态</h2><p class="card-sub">本地库 '+total+' 条 · 上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量</p></div></div><span class="tag '+(running?'warn':'ok')+'">'+(running?'同步进行中':'已就绪')+'</span></div>'+
   '<div class="lib-list"><div class="lib-row lib-head"><span>媒体库</span><span>条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg"></p></section>'+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.server+'</span><div><h2>服务器设置</h2><p class="card-sub">修改客户端显示的服务器名称</p></div></div><span class="tag">Emby</span></div>'+
@@ -1745,11 +2433,17 @@ async function main(){
   '<form class="form-grid" onsubmit="addUser(event)"><label class="field"><span>用户名</span><input id="nu" autocomplete="username" placeholder="例如：family" required></label><label class="field"><span>密码</span><input id="np" type="password" autocomplete="new-password" placeholder="至少 6 位" minlength="6" required></label><button class="btn" id="addUserBtn" type="submit">创建账号</button></form><p class="form-msg err" id="uerr"></p></section>'+
   '<footer class="foot"><span>FAKEMBY · 本地媒体库</span><button class="link-btn" type="button" onclick="logout()">退出面板</button></footer></main>'+
   '<div class="modal-mask" id="modalMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><h3 id="modalTitle"></h3><p id="modalDesc"></p><label class="field" id="modalField" hidden><span id="modalLabel">新密码</span><input id="modalInput" type="password" autocomplete="new-password" placeholder="至少 6 位"></label><p class="form-msg err" id="modalErr"></p><div class="modal-actions"><button class="ghost" id="modalCancel" type="button">取消</button><button class="btn" id="modalOk" type="button">确认</button></div></div></div>'+
+  '<div class="modal-mask" id="devicesMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="devicesTitle" style="width:min(100%,460px)"><h3 id="devicesTitle">登录设备</h3><div id="devicesBody" style="margin-top:10px"></div></div></div>'+
   '<div class="toast" id="toast"></div>';
   bindUserActions();
+  updState=st.update||{};renderUpdateCard(updState);
+  var updPending=false;try{updPending=localStorage.getItem('fakemby_update_pending')==='1';}catch(e){}
+  if(updState.running||updPending)ensureUpdatePoll();else autoCheckUpdate();
   if(tmdbSearched)renderTmdbResults(tmdbResults);
 }
+document.addEventListener('click',function(e){var dm=document.getElementById('devicesMask');if(dm&&e.target===dm)dm.hidden=true;});
 function bindUserActions(){
+  document.querySelectorAll('.js-devices').forEach(function(btn){btn.addEventListener('click',function(){openDevices(btn.dataset.id,btn.dataset.name);});});
   document.querySelectorAll('.js-reset').forEach(function(btn){btn.addEventListener('click',function(){resetPw(btn.dataset.id,btn.dataset.name);});});
   document.querySelectorAll('.js-del').forEach(function(btn){btn.addEventListener('click',function(){delUser(btn.dataset.id,btn.dataset.name);});});
 }
@@ -1846,15 +2540,22 @@ async function logout(){try{await api('/panel/api/logout',{method:'POST'});}catc
 main();
 </script></body></html>`;
 async function handlePanel(req, res, path, method) {
+  let m;
   if (path === '/' || path === '/panel' || path === '/web' || path.startsWith('/web/'))
     return send(res, 200, PANEL_HTML, 'text/html; charset=utf-8');
   if (path === '/panel/api/login' && method === 'POST') {
     if (!PANEL_PASSWORD) return send(res, 503, { ErrorMessage: '未设置 PANEL_PASSWORD，面板已禁用' });
+    const limitKey = 'panel:' + clientIp(req);
+    const retry = loginLimitRetry(limitKey);
+    if (retry) { res.setHeader('Retry-After', String(retry)); return send(res, 429, { ErrorMessage: '登录失败次数过多，请 ' + Math.ceil(retry / 60) + ' 分钟后再试' }); }
     const body = await readBody(req);
     const got = Buffer.from(String(body.password || ''));
     const want = Buffer.from(PANEL_PASSWORD);
-    if (got.length !== want.length || !crypto.timingSafeEqual(got, want))
+    if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
+      recordLoginFailure(limitKey, 5, 10 * 60000);
       return send(res, 401, { ErrorMessage: '面板管理密码错误' });
+    }
+    clearLoginFailures(limitKey);
     const exp = Date.now() + 7 * 86400000;
     res.setHeader('Set-Cookie', 'fakemby_panel=' + encodeURIComponent(panelSessionToken(exp)) +
       '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + 7 * 86400);
@@ -1865,10 +2566,52 @@ async function handlePanel(req, res, path, method) {
     res.setHeader('Set-Cookie', 'fakemby_panel=; Path=/; HttpOnly; Max-Age=0');
     return send(res, 200, { ok: true });
   }
-  if (path === '/panel/api/status')
-    return send(res, 200, { port: PORT, serverName: SERVER_NAME, sync: syncStatus(),
-      tmdb: tmdbStatus(),
-      users: listUsers().map(u => ({ id: u.id, username: u.username, created_at: u.created_at })) });
+  if (path === '/panel/api/status') {
+    const sessCount = db ? new Map(db.prepare('SELECT user_id, COUNT(*) c FROM sessions GROUP BY user_id').all().map(r => [r.user_id, Number(r.c)])) : new Map();
+    return send(res, 200, { port: PORT, serverName: SERVER_NAME, version: SERVER_VERSION,
+      sync: syncStatus(), tmdb: tmdbStatus(),
+      update: updater.publicSnapshot(DATA_DIR, SERVER_VERSION),
+      users: listUsers().map(u => ({ id: u.id, username: u.username, created_at: u.created_at,
+        sessions: sessCount.get(u.id) || 0 })) });
+  }
+  if (path === '/panel/api/version' && method === 'GET') {
+    const check = new URL(req.url, 'http://localhost').searchParams.get('check') === '1';
+    const snap = check ? await updater.checkForUpdate({ dataDir: DATA_DIR, currentVersion: SERVER_VERSION })
+      : updater.publicSnapshot(DATA_DIR, SERVER_VERSION);
+    return send(res, 200, snap);
+  }
+  if (path === '/panel/api/update' && method === 'POST') {
+    const body = await readBody(req);
+    let plan;
+    try { plan = detectUpdatePlan(); } catch (e) { plan = { error: e.message }; }
+    if (plan.error) return send(res, 409, { ErrorMessage: plan.error });
+    const snap = await updater.startUpdate({
+      baseDir: __dirname, dataDir: DATA_DIR, port: PORT, currentVersion: SERVER_VERSION,
+      mode: plan.mode, launchStyle: plan.launchStyle, oldPid: process.pid, force: !!body.force,
+    });
+    if (snap.ok === false && !snap.running) return send(res, 500, { ErrorMessage: snap.error || '更新启动失败', ...snap });
+    return send(res, 202, snap);
+  }
+  if (path === '/panel/api/sessions' && method === 'GET')
+    return send(res, 200, { items: listSessions() });
+  if ((m = /^\/panel\/api\/sessions\/([A-Za-z0-9]+)$/.exec(path)) && method === 'DELETE') {
+    const ok = revokeSession(m[1]);
+    return send(res, ok ? 200 : 404, ok ? { ok: true } : { ErrorMessage: '会话不存在或已失效' });
+  }
+  if ((m = /^\/panel\/api\/users\/([^/]+)\/sessions$/.exec(path)) && method === 'DELETE') {
+    const n = revokeUserSessions(m[1]);
+    return send(res, 200, { ok: true, revoked: n });
+  }
+  if (path === '/panel/api/tmdb/failed/retry' && method === 'POST') {
+    if (!TMDB_ENABLED || !TMDB_KEY) return send(res, 400, { ErrorMessage: '请先开启 TMDB 聚合匹配并配置 API Key' });
+    if (tmdbRetry.running) return send(res, 409, { ErrorMessage: '失败重试任务已在运行', ...tmdbStatus() });
+    runTmdbRetryFailed().catch(e => console.error('[tmdb] retry failed:', e.message));
+    return send(res, 202, { started: true, ...tmdbStatus() });
+  }
+  if (path === '/panel/api/tmdb/failed/stop' && method === 'POST') {
+    tmdbRetry.stopRequested = true;
+    return send(res, 200, { ok: true, ...tmdbStatus() });
+  }
   if (path === '/panel/api/server-name' && method === 'POST') {
     if (!db) return send(res, 503, { ErrorMessage: '数据库不可用，无法保存服务器名称' });
     const body = await readBody(req);
@@ -1884,7 +2627,6 @@ async function handlePanel(req, res, path, method) {
     const u = createUser(body.username, body.password);
     return send(res, 201, { id: u.id, username: u.username });
   }
-  let m;
   if ((m = /^\/panel\/api\/users\/([^/]+)$/.exec(path)) && method === 'DELETE') {
     deleteUser(m[1]); return send(res, 200, { ok: true });
   }
@@ -1962,19 +2704,36 @@ const server = http.createServer(async (req, res) => {
       return await handlePanel(req, res, path, method);
     if (path === '/System/Ping') return send(res, 200, 'Emby Server', 'text/plain');
     if (path === '/System/Info/Public') return send(res, 200, { LocalAddress: '', ServerName: SERVER_NAME,
-      Version: '4.8.11.0', ProductName: 'Emby Server', OperatingSystem: 'Linux', Id: SERVER_ID });
-    if (path === '/Users/Public') return send(res, 200, listUsers().map(userObj));
+      Version: '4.8.11.0', ProductName: 'Emby Server', OperatingSystem: 'Linux', Id: SERVER_ID,
+      FakembyVersion: SERVER_VERSION });
+    if (path === '/Users/Public') {
+      if (!ALLOW_PUBLIC_USERS) return send(res, 200, []);
+      return send(res, 200, listUsers().map(u => ({ Name: u.username, Id: u.id, HasPassword: true, HasConfiguredPassword: true })));
+    }
     if (path === '/Users/AuthenticateByName' && method === 'POST') {
       const body = await readBody(req);
-      const loginUser = verifyUser(String(body.Username || ''), String(body.Pw != null ? body.Pw : body.Password || ''));
+      const username = String(body.Username || '');
+      const ip = clientIp(req);
+      const limitKey = 'emby:' + ip + ':' + username.toLowerCase();
+      const retry = loginLimitRetry(limitKey);
+      if (retry) { res.setHeader('Retry-After', String(retry)); return send(res, 429, { ErrorMessage: 'Too many failed login attempts' }); }
+      const loginUser = verifyUser(username, String(body.Pw != null ? body.Pw : body.Password || ''));
       if (loginUser) {
+        clearLoginFailures(limitKey);
+        const auth = String(req.headers['x-emby-authorization'] || req.headers['authorization'] || '');
+        const pick = (re) => { const mm = re.exec(auth); return mm ? mm[1] : ''; };
+        const client = pick(/Client="([^"]*)"/) || String(body.Client || 'Emby');
+        const deviceName = pick(/Device="([^"]*)"/) || String(body.DeviceName || body.Device || 'Emby Client');
+        const deviceId = String(body.DeviceId || pick(/DeviceId="([^"]*)"/) || '');
+        const accessToken = createSession(loginUser, { client, deviceId, deviceName, ip });
         return send(res, 200, { User: userObj(loginUser), SessionInfo: { Id: crypto.randomUUID(), UserId: loginUser.id,
-          UserName: loginUser.username, Client: 'FakeEmby', DeviceName: 'FakeEmby', DeviceId: 'fake-emby',
+          UserName: loginUser.username, Client: client, DeviceName: deviceName, DeviceId: deviceId,
           ApplicationVersion: '1.0.0', IsActive: true, SupportsMediaControl: true, SupportsRemoteControl: true,
           NowPlayingItem: null, PlayState: { CanSeek: true, IsPaused: false, IsMuted: false, RepeatMode: 'RepeatNone', PositionTicks: 0 },
           AdditionalUsers: [], ServerId: SERVER_ID },
-          AccessToken: tokenFor(loginUser), ServerId: SERVER_ID });
+          AccessToken: accessToken, ServerId: SERVER_ID });
       }
+      recordLoginFailure(limitKey, 8, 10 * 60000);
       return send(res, 401, { ErrorMessage: 'Invalid user or password' });
     }
     const currentUser = authedUser(req, url);
@@ -2066,18 +2825,22 @@ const server = http.createServer(async (req, res) => {
         img = (m[2] === 'Backdrop' && vod.vod_pic_slide) ? vod.vod_pic_slide : vod.vod_pic;
       }
       if (!img) return send(res, 404, null);
-      const upstream = await fetch(img.startsWith('//') ? 'https:' + img : img,
-        { headers: { 'User-Agent': UA, Referer: 'https://changzhang.tv/' }, signal: AbortSignal.timeout(15000) });
-      if (!upstream.ok) return send(res, 404, null);
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      res.writeHead(200, { 'Content-Type': upstream.headers.get('content-type') || 'image/jpeg',
-        'Content-Length': buf.length, 'Cache-Control': 'public, max-age=86400' });
-      return res.end(buf);
+      try {
+        const got = await safeImageFetch(img);
+        res.writeHead(200, { 'Content-Type': got.contentType,
+          'Content-Length': got.buf.length, 'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff' });
+        return res.end(got.buf);
+      } catch (e) {
+        console.error('[image] blocked/failed:', e.message);
+        return send(res, 404, null);
+      }
     }
     if ((m = /^\/Items\/([^/]+)\/PlaybackInfo$/.exec(path))) {
       if (method === 'POST') await readBody(req);
       const { ep } = await resolvePlayable(m[1], true, uid); // play URLs always fetched live
-      return send(res, 200, { MediaSources: mediaSources(m[1], ep),
+      const probes = await Promise.all(ep.sources.map(s => probeHls(s.url).catch(() => null)));
+      return send(res, 200, { MediaSources: mediaSources(m[1], ep, probes),
         PlaySessionId: crypto.randomUUID().replace(/-/g, '') });
     }
     if ((m = /^\/Videos\/([^/]+)\/(stream|master\.m3u8|original\.m3u8)$/.exec(path))) {
@@ -2129,7 +2892,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 server.listen(PORT, HOST, () => {
-  console.log(`FAKEMBY listening on ${HOST}:${PORT} panel=${PANEL_PASSWORD ? 'on' : 'OFF (set PANEL_PASSWORD)'} users=${listUsers().length} db=${db ? DATA_DIR : 'off (live-only)'}`);
+  console.log(`FAKEMBY listening on ${HOST}:${PORT} version=${SERVER_VERSION} panel=${PANEL_PASSWORD ? 'on' : 'OFF (set PANEL_PASSWORD)'} users=${listUsers().length} db=${db ? DATA_DIR : 'off (live-only)'}`);
+  if (!process.env.TOKEN_SECRET) console.warn('[security] 未设置 TOKEN_SECRET，当前使用面板密码派生密钥；公网部署请设置随机 TOKEN_SECRET');
+  if (PANEL_PASSWORD && String(PANEL_PASSWORD).length < 12) console.warn('[security] PANEL_PASSWORD 过短，建议至少 12 位');
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(path.join(DATA_DIR, 'server.pid'), String(process.pid)); } catch {}
+  updater.onServerReady({ dataDir: DATA_DIR, currentVersion: SERVER_VERSION });
   if (db) {
     setTimeout(() => runSync('startup'), 1000);
     syncState.timer = setInterval(() => runSync('interval'), SYNC_INTERVAL_MIN * 60000);
