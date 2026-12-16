@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FAKEMBY/main/install.
 `ProtectSystem=strict`，只放开 `/opt/fakemby` 可写），并尝试放行防火墙、自检。
 重跑同一命令可升级（保留数据与原 `.env`）。
 非交互：`FAKEMBY_PORT=8096 FAKEMBY_PANEL_PASSWORD=xxx bash install.sh`；
-指定版本：`FAKEMBY_VERSION=2.1.1 bash install.sh`；
+指定版本：`FAKEMBY_VERSION=2.1.2 bash install.sh`；
 只看计划不执行：`bash install.sh --dry-run`。
 
 装完打开 `http://你的VPSIP:端口`，用面板管理密码登录，在面板里
@@ -83,10 +83,10 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 | `PORT` | `8096` | 监听端口（面板与 Emby API 同端口） |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `PANEL_PASSWORD` | 空（面板禁用） | **面板管理密码**，一键部署时询问设置 |
-| `TOKEN_SECRET` | 由面板密码派生（会警告） | 会话 token 密钥，安装脚本自动生成随机串；请显式设置 |
+| `TOKEN_SECRET` | 由面板密码派生（会警告） | 会话 token 密钥，安装脚本自动生成随机串；请显式设置，Compose 未设置会拒绝启动 |
 | `EMBY_USERNAME` / `EMBY_PASSWORD` | 空 | 可选：预置一个 Emby 账号（不存在时创建）；日常在面板管理 |
 | `SERVER_NAME` | `czzy` | 播放器里显示的服务器名（面板也可改） |
-| `CZZY_API` | `https://api.changzhang.tv/api.php/provide/vod/` | MacCMS 采集接口地址 |
+| `SOURCE_API` / `CZZY_API` | `https://api.changzhang.tv/api.php/provide/vod/` | MacCMS 采集接口地址（`SOURCE_API` 优先，`CZZY_API` 兼容旧配置） |
 | `DATA_DIR` | `./data` | 本地库目录（SQLite、账号、更新状态） |
 | `SYNC_INTERVAL_MIN` | `30` | 增量同步间隔（分钟） |
 | `SYNC_CONCURRENCY` | `4` | 全量同步并发页数（1–16） |
@@ -96,6 +96,7 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 | `DETAIL_CACHE_MIN` | `60` | 详情/播放线路缓存分钟数；PlaybackInfo 始终现取 |
 | `SYNC_ONLY_TYPES` | 空 | 只同步指定大类 type（逗号分隔），测试/减负用 |
 | `TOKEN_TTL_DAYS` | `180` | 新登录会话有效期（天），使用中滑动续期 |
+| `LEGACY_TOKEN_GRACE_DAYS` | `7` | 旧版 HMAC token 兼容宽限期（天）；首次升级后开始计时，到期后必须重新登录拿可吊销会话，设为 `0` 立即失效 |
 | `ALLOW_PUBLIC_USERS` | `0` | 默认 `/Users/Public` 返回空；设 `1` 才允许未登录列出用户名（仅最小字段） |
 | `IMAGE_MAX_BYTES` | `10485760` | 海报代理单张最大字节数（1–30MB） |
 | `IMAGE_TIMEOUT_MS` | `15000` | 海报代理超时（毫秒） |
@@ -108,8 +109,9 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 | `FAKEMBY_UPDATE_BRANCH` | `main` | 在线更新分支 |
 | `FAKEMBY_UPDATE_GITHUB_BASE` / `FAKEMBY_UPDATE_RAW_BASE` | GitHub 官方 | 更新源镜像地址（自建镜像时用） |
 | `SOURCE_REFERER` | 源站 origin | 请求源站/海报时带的 Referer |
-| `SOURCE_PLAY_DOMAINS` | `czzyplay.com` | 逗号分隔；匹配这些播放域名并改写成 m3u8 直链 |
-| `SOURCE_CONFIG_JSON` | 空 | 覆盖源站库分类/子分类/Referer/播放域名；也可放 `DATA_DIR/source-config.json` |
+| `SOURCE_PLAY_DOMAINS` | `czzyplay.com` | 逗号分隔；未配置 `playRewrite` 时，匹配这些播放域名并按内置 `/share`/`/play` 规则改写成 m3u8 直链 |
+| `SOURCE_PLAY_REWRITE_JSON` | 空 | JSON 数组，自定义播放地址改写规则 `[{ "pattern": "正则", "replace": "替换串" }]` |
+| `SOURCE_CONFIG_JSON` | 空 | 覆盖源站库分类/子分类/Referer/播放地址改写；也可放 `DATA_DIR/source-config.json` |
 
 #### 接入其它 MacCMS 源
 
@@ -120,6 +122,10 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 {
   "referer": "https://example.com/",
   "playDomains": ["exampleplay.com", "cdn.example.com"],
+  "playRewrite": [
+    { "pattern": "^https://exampleplay\\.com/share/([0-9]+)/([A-Za-z0-9_-]+)\\.html$",
+      "replace": "https://exampleplay.com/play/$1/$2/index.m3u8" }
+  ],
   "libraries": [
     { "type": 1, "name": "电影", "collection": "movies", "tmdb": true },
     { "type": 2, "name": "连续剧", "collection": "tvshows", "tmdb": true }
@@ -128,8 +134,12 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 }
 ```
 
-未提供的字段沿用默认值。`CZZY_API` 指向新源采集接口即可；如果源站播放地址规则差异较大，
-需要按实际链接调整 `shareToPlay` 或补配置字段。
+- 未提供的字段沿用默认值；`libraries` 里 `collection: "movies"` 的 type 会被识别为电影，
+  其余为剧集，不再写死 type 1；`tmdb: false` 的库不参与 TMDB 匹配。
+- 把 `SOURCE_API`（或兼容的 `CZZY_API`）指向新源采集接口即可。
+- 播放地址改写规则 `playRewrite` 按顺序用正则匹配，`replace` 支持 `$1` 等分组；
+  留空时使用 `playDomains` 的内置 czzyplay 规则。其它 MacCMS 源的路径格式不同，
+  在这里写一条规则即可，无需改代码。
 
 ## 同步机制
 
@@ -140,7 +150,8 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 - **增量**：按 `vod_time` 倒序抓头部页。每轮有抓取页数上限（`SYNC_MAX_PAGES`，默认 50）；
   **超过上限时保存续跑页码/截止时间/本轮见过的最大时间，不推进水位线**，下一轮从断点继续，
   直到追平才推进水位线，避免“超 50 页的老条目永久丢失”。
-- **元数据变更**：即使 `vod_time` 没变，只要条目元数据变化也会更新本地记录并失效详情/播放缓存。
+- **元数据/播放地址变更**：即使 `vod_time` 没变，只要条目元数据 JSON 变化或源站
+  `vod_play_url` 指纹变化，也会更新本地记录并失效详情/播放缓存。
 - **定期全量对账**：默认每 168 小时（可关）重新全量扫描一次，扫描完成后删除源站已删条目及其
   详情缓存/TMDB 映射以及这些被删媒体对应的用户数据（收藏/播放进度）。旧版未带
   全量会话标记的从中途续跑时会跳过删除步骤，防止误删。
@@ -161,10 +172,11 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
   返回 429/401，成功后清零。
 - 面板创建多个 Emby 账号；每个账号的收藏/已看/进度互相隔离。**所有账号的
   `Policy.IsAdministrator=false`**（只是播放用，不再全部标记管理员）。
-- 每次播放器登录生成独立会话 token（`sess_` 前缀，数据库只存 SHA-256），
+- 新登录会话 token（`sess_` 前缀，数据库只存 SHA-256），
   默认 180 天有效并滑动续期；面板账号行可查看「设备」数，进入设备列表可**单设备踢下线**
   或**全部设备踢下线**。删除账号/重置密码会同步吊销该账号全部会话。
-- 旧版 HMAC token 兼容但改密码后失效（`legacy_revoked`）。
+- 旧版无时间戳 HMAC token 只在 `LEGACY_TOKEN_GRACE_DAYS`（默认首次升级后 7 天）内兼容，
+  到期后一律拒绝，必须重新登录换 `sess_` 会话；改密码/踢下线会立即失效（`legacy_revoked`）。
 - `/Users/Public` 默认返回 `[]`，不向未登录者泄露用户名。
 - 海报代理只允许 http/https + 80/443，拒绝 localhost/内网/链路本地/保留地址，
   DNS 解析后固定已验证公网 IP 防 DNS rebinding，最多 3 次重定向，要求响应为 `image/*`，
@@ -176,9 +188,11 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 - 用户名/密码：面板里创建的 Emby 账号（不是面板管理密码）
 - 媒体库会出现：电影 / 连续剧 / 动漫 / 综艺 / 短剧 / 体育
 - 分类筛选走 Genres（默认 37 个子分类）；搜索走本地库
-- 播放信息：`PlaybackInfo` / 详情会并发探测 m3u8 的 `RESOLUTION`、`BANDWIDTH`、`CODECS`
-  并缓存 30 分钟，返回真实的宽高、码率、编码与时长/字幕（能探到的才有，不伪造）；
-  探测不到时保留 h264/aac 默认回退。
+- 播放信息：`PlaybackInfo` / 详情会并发探测 m3u8：
+  master 解析 `RESOLUTION`、`BANDWIDTH`、`CODECS`、`#EXT-X-MEDIA` 字幕轨，
+  再拉取最高码率子播放列表汇总 `#EXTINF` 得到 VOD 时长（读到 `#EXT-X-ENDLIST` 才算完整），
+  结果缓存 30 分钟；返回真实宽高、码率、编码、`RunTimeTicks` 与字幕 `MediaStreams`
+  （含语言、默认轨、外置 `DeliveryUrl`）。探测不到编码时不再伪造 h264/aac 写死值。
 
 ## TMDB 聚合匹配
 
@@ -191,7 +205,8 @@ TMDB 作品聚合的播放器能把本服务的内容并进同一部电影/剧�
   也可用 `TMDB_API_KEY` 环境变量注入（优先）。
 - 第一次开启会从**新入库倒序**跑全量（电影/连续剧/动漫/综艺，可配置哪些库参与），
   面板可随时「停止全量」；后台匹配失败条目写入 `tmdb_failed` 表，不再“游标越过后永久漏掉”：
-  面板显示失败数量并提供「重试失败项」「停止重试」，重试只处理失败表里的条目。
+  面板显示失败列表（最多 20 条，含失败原因/尝试次数），每条可**单独重试**，也提供
+  「重试失败项」「停止重试」批量处理失败表里的条目。
 - 全量完成后，每次同步结束只补 `first_seen_at` 之后的新条目；全量游标和增量游标分开保存，
   重启不丢。
 - 面板搜索框可以搜本地库任意电影/剧集，单独「自动匹配」或「指定 ID / 改 ID」；

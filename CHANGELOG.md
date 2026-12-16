@@ -1,5 +1,15 @@
 # 更新日志
 
+## 2.1.2 · 2026-12-16
+
+- 多源配置补全：`SOURCE_API` 与 `CZZY_API` 均可指向 MacCMS 采集接口；`libraries` 配置自动决定电影/剧集类型，不再写死 type 1；新增 `playRewrite` 正则改写规则（`SOURCE_PLAY_REWRITE_JSON` 或 `source-config.json`），不同源站播放地址格式无需改代码。
+- 播放地址指纹 `play_hash` 入库，`vod_time` 与元数据不变但 `vod_play_url` 变化时也会更新并失效详情缓存。
+- HLS 探测补齐 VOD 时长（最高码率子列表 `EXTINF` 汇总，需读到 `ENDLIST`）与字幕轨（`#EXT-X-MEDIA` 语言/名称/默认轨/外置地址），`RunTimeTicks`/`MediaStreams` 输出真实信息；探测不到编码时不再写死 h264/aac。
+- 旧版 HMAC token 增加 7 天迁移宽限期（`LEGACY_TOKEN_GRACE_DAYS`），到期后强制重新登录换可过期、可吊销的 `sess_` 会话。
+- TMDB 失败列表展示每条失败原因与尝试次数，支持单条重试。
+- Docker Compose 未设置 `TOKEN_SECRET` 时拒绝启动，避免退化成从面板密码派生密钥。
+- 本地 FTS 搜索/媒体库类型过滤适配自定义源站 `libraries` 配置。
+
 ## 2.1.1 · 2026-12-16
 
 - 修复旧库升级后 FTS5 索引未实际重建导致同步/更新条目报 `database disk image is malformed`：改为检查 `items_fts_docsize` 影子表数量并做完整性校验，缺失或不一致时自动 rebuild；启动迁移后所有条目可正常写入和搜索。

@@ -8,8 +8,8 @@ services:
     environment:
       PORT: "8096"
       PANEL_PASSWORD: "change-me-panel-password"  # 面板管理密码，务必改；Emby 账号在面板里创建
-      # 登录 token 密钥，务必改成随机串，例如: openssl rand -hex 32
-      TOKEN_SECRET: "${TOKEN_SECRET:-}"
+      # 登录 token 密钥，必须设置随机串，例如: TOKEN_SECRET=$(openssl rand -hex 32) docker compose up -d --build
+      TOKEN_SECRET: "${TOKEN_SECRET:?请先设置 TOKEN_SECRET，例如 openssl rand -hex 32}"
       SERVER_NAME: "czzy"
       # CZZY_API: "https://api.changzhang.tv/api.php/provide/vod/"
       # SYNC_INTERVAL_MIN: "30"      # 增量同步间隔（分钟）
