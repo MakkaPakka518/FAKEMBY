@@ -130,10 +130,19 @@ function defaultState(currentVersion) {
     targetVersion: '', mode: '', helperPid: 0, transaction: '', log: [], changelog: '',
   };
 }
+function clearStaleResultState(st, currentVersion) {
+  if (st.running || (st.ok !== true && st.ok !== false)) return false;
+  const targetMismatch = !!st.targetVersion && compareVersions(st.targetVersion, currentVersion) !== 0;
+  const olderLatest = st.ok === true && !!st.latest && compareVersions(st.latest, currentVersion) < 0;
+  if (!targetMismatch && !olderLatest) return false;
+  Object.assign(st, defaultState(currentVersion));
+  return true;
+}
 function publicSnapshot(dataDir, currentVersion) {
   const st = Object.assign(defaultState(currentVersion), readState(dataDir));
+  const staleCleared = clearStaleResultState(st, currentVersion);
   st.current = currentVersion;
-  if (st.latest) st.available = compareVersions(st.latest, currentVersion) > 0;
+  st.available = st.latest ? compareVersions(st.latest, currentVersion) > 0 : false;
   if (st.running && st.helperPid && !pidAlive(st.helperPid) && !['restart', 'health', 'starting'].includes(st.phase)) {
     const age = Date.now() - Number(st.startedAt || 0);
     if (age > 8000) {
@@ -141,11 +150,15 @@ function publicSnapshot(dataDir, currentVersion) {
       st.message = st.error; st.log = [...(st.log || []), nowIso() + '  ' + st.error];
       writeStateAtomic(dataDir, st);
     }
+  } else if (staleCleared) {
+    writeStateAtomic(dataDir, st);
   }
   return st;
 }
 async function checkForUpdate({ dataDir, currentVersion }) {
   const st = Object.assign(defaultState(currentVersion), readState(dataDir));
+  clearStaleResultState(st, currentVersion);
+  st.current = currentVersion;
   try {
     const latest = await resolveLatest();
     st.current = currentVersion; st.latest = latest.version; st.latestCommit = latest.commit;
