@@ -1663,19 +1663,53 @@ function isPrivateIp(ip) {
       v6.startsWith('fea') || v6.startsWith('feb') || v6.startsWith('ff')) return true;
   return false;
 }
-function pinnedRequest(u, ip, family, timeoutMs) {
+function pinnedRequest(u, addrs, timeoutMs) {
+  // Node 22/24 的 net/tls 会用 lookup(..., { all: true }) 做 Happy Eyeballs；
+  // 此时回调必须返回地址数组，返回 (err, ip, family) 会报 Invalid IP address: undefined。
+  const list = (Array.isArray(addrs) ? addrs : [addrs])
+    .filter(a => a && a.address).map(a => ({ address: a.address, family: a.family }));
+  if (!list.length) return Promise.reject(new Error('图片域名无解析结果'));
+  const first = list[0];
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => { if (settled) return; settled = true; fn(value); };
     const mod = u.protocol === 'https:' ? https : http;
     const req = mod.request({
       protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path: u.pathname + u.search, method: 'GET',
       headers: { 'User-Agent': UA, Referer: SITE_REFERER, Accept: 'image/avif,image/webp,image/*,*/*;q=0.8' },
-      lookup: (hostname, opts, cb) => cb(null, ip, family),
+      lookup: (hostname, opts, cb) => {
+        if (opts && opts.all) return cb(null, list);
+        return cb(null, first.address, first.family);
+      },
       timeout: timeoutMs,
       servername: u.protocol === 'https:' ? u.hostname : undefined,
-    }, res => resolve({ req, res }));
+    }, res => {
+      const status = Number(res.statusCode || 0);
+      const headers = res.headers || {};
+      if ([301, 302, 303, 307, 308].includes(status) || status !== 200) {
+        res.resume();
+        return finish(resolve, { status, headers, body: null });
+      }
+      const ctype = String(headers['content-type'] || '').toLowerCase();
+      if (!ctype.startsWith('image/')) {
+        res.resume();
+        return finish(resolve, { status, headers, body: null });
+      }
+      const clen = Number(headers['content-length'] || 0);
+      if (clen > IMAGE_MAX_BYTES) { res.destroy(); return finish(reject, new Error('图片超过大小上限')); }
+      const chunks = []; let total = 0;
+      res.on('data', c => {
+        total += c.length;
+        if (total > IMAGE_MAX_BYTES) { res.destroy(); finish(reject, new Error('图片超过大小上限')); return; }
+        chunks.push(Buffer.from(c));
+      });
+      res.on('end', () => finish(resolve, { status, headers, body: Buffer.concat(chunks) }));
+      res.on('error', err => finish(reject, err));
+      res.on('aborted', () => finish(reject, new Error('图片传输中断')));
+    });
     req.on('timeout', () => req.destroy(new Error('图片请求超时')));
-    req.on('error', reject);
+    req.on('error', err => finish(reject, err));
     req.end();
   });
 }
@@ -1700,31 +1734,16 @@ async function safeImageFetch(rawUrl) {
     }
     if (!Array.isArray(addrs) || !addrs.length) throw new Error('图片域名无解析结果');
     if (addrs.some(a => isPrivateIp(a.address))) throw new Error('图片地址指向内网或保留地址');
-    const picked = addrs[0];
-    const { req, res } = await pinnedRequest(u, picked.address, picked.family, IMAGE_TIMEOUT_MS);
-    const status = Number(res.statusCode || 0);
-    if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
-      res.resume();
-      current = new URL(String(res.headers.location), u).toString();
+    const got = await pinnedRequest(u, addrs, IMAGE_TIMEOUT_MS);
+    const status = Number(got.status || 0);
+    if ([301, 302, 303, 307, 308].includes(status) && got.headers.location) {
+      current = new URL(String(got.headers.location), u).toString();
       continue;
     }
-    if (status !== 200) { res.resume(); throw new Error('图片上游 HTTP ' + status); }
-    const ctype = String(res.headers['content-type'] || '').toLowerCase();
-    if (!ctype.startsWith('image/')) { res.resume(); throw new Error('上游返回的不是图片'); }
-    const clen = Number(res.headers['content-length'] || 0);
-    if (clen > IMAGE_MAX_BYTES) { res.destroy(); throw new Error('图片超过大小上限'); }
-    const chunks = []; let total = 0;
-    await new Promise((resolve, reject) => {
-      res.on('data', c => {
-        total += c.length;
-        if (total > IMAGE_MAX_BYTES) { res.destroy(); reject(new Error('图片超过大小上限')); return; }
-        chunks.push(c);
-      });
-      res.on('end', resolve);
-      res.on('error', reject);
-      res.on('aborted', () => reject(new Error('图片传输中断')));
-    });
-    return { buf: Buffer.concat(chunks), contentType: ctype || 'image/jpeg' };
+    if (status !== 200) throw new Error('图片上游 HTTP ' + status);
+    const ctype = String(got.headers['content-type'] || '').toLowerCase();
+    if (!ctype.startsWith('image/') || !got.body) throw new Error('上游返回的不是图片');
+    return { buf: got.body, contentType: ctype || 'image/jpeg' };
   }
   throw new Error('图片重定向次数过多');
 }
@@ -2486,7 +2505,7 @@ function renderUpdateCard(u){
       (!running&&u.latest&&!available?'<button class="ghost" type="button" onclick="startUpdate(true)">重装最新版</button>':'')+
     '</div>'+
     (u.changelog?'<details class="upd-changelog"><summary>查看更新日志</summary><pre>'+esc(u.changelog)+'</pre></details>':'')+
-    '<pre class="upd-log" id="updLog"'+(logs.length?'':' hidden')+'>'+esc(logs.join('\n'))+'</pre>'+
+    '<pre class="upd-log" id="updLog"'+(logs.length?'':' hidden')+'>'+esc(logs.join('\\n'))+'</pre>'+
     '<p class="hint">点「立即更新」后由独立后台进程执行，面板关闭、手机锁屏或切到后台都不会中断；再次打开面板会立即恢复实时进度。更新完成后面板自动刷新，失败会自动回滚到旧版本。</p>';
   box.innerHTML=html;
 }

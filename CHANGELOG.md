@@ -1,5 +1,10 @@
 # 更新日志
 
+## 2.1.3 · 2026-12-16
+
+- 修复面板一直停在“加载中”无法登录：在线更新卡片里 `logs.join('\n')` 在模板字符串输出 HTML 时变成真实换行，浏览器解析内联脚本报 `SyntaxError: Invalid or unexpected token`；改为正确输出转义换行。
+- 修复海报全部空白/图片请求超时：SSRF 防护的固定 IP 请求 `lookup` 回调未适配 Node 22/24 Happy Eyeballs 的 `{ all: true }`（报 `Invalid IP address: undefined`），并改为在响应回调内立即读取响应体，避免 await 后丢失 body；海报代理恢复正常。
+
 ## 2.1.2 · 2026-12-16
 
 - 多源配置补全：`SOURCE_API` 与 `CZZY_API` 均可指向 MacCMS 采集接口；`libraries` 配置自动决定电影/剧集类型，不再写死 type 1；新增 `playRewrite` 正则改写规则（`SOURCE_PLAY_REWRITE_JSON` 或 `source-config.json`），不同源站播放地址格式无需改代码。
