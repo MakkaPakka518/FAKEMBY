@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FAKEMBY/main/install.
 `ProtectSystem=strict`，只放开 `/opt/fakemby` 可写），并尝试放行防火墙、自检。
 重跑同一命令可升级（保留数据与原 `.env`）。
 非交互：`FAKEMBY_PORT=8096 FAKEMBY_PANEL_PASSWORD=xxx bash install.sh`；
-指定版本：`FAKEMBY_VERSION=2.1.0 bash install.sh`；
+指定版本：`FAKEMBY_VERSION=2.1.1 bash install.sh`；
 只看计划不执行：`bash install.sh --dry-run`。
 
 装完打开 `http://你的VPSIP:端口`，用面板管理密码登录，在面板里

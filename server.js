@@ -170,9 +170,17 @@ try {
       CREATE TRIGGER IF NOT EXISTS items_fts_au AFTER UPDATE OF name,sub ON items BEGIN
         INSERT INTO items_fts(items_fts,rowid,name,sub) VALUES('delete',old.vod_id,old.name,old.sub);
         INSERT INTO items_fts(rowid,name,sub) VALUES(new.vod_id,new.name,new.sub); END;`);
-    const hasItems = Number(db.prepare('SELECT COUNT(*) c FROM items').get().c) > 0;
-    const hasFts = Number(db.prepare('SELECT COUNT(*) c FROM items_fts').get().c) > 0;
-    if (hasItems && !hasFts) db.exec("INSERT INTO items_fts(items_fts) VALUES('rebuild')");
+    // 注意：FTS5 外部内容表的 SELECT COUNT(*) 读的是 content 表(items)，不是索引本身；
+    // 必须看 items_fts_docsize 影子表判断索引是否真的建好，否则空索引在 UPDATE/DELETE 触发器
+    // 执行 'delete' 时会报 database disk image is malformed。
+    const itemCount = Number(db.prepare('SELECT COUNT(*) c FROM items').get().c);
+    const indexedCount = Number(db.prepare('SELECT COUNT(*) c FROM items_fts_docsize').get().c);
+    let needFtsRebuild = itemCount > 0 && indexedCount !== itemCount;
+    if (!needFtsRebuild && itemCount > 0) {
+      try { db.exec("INSERT INTO items_fts(items_fts) VALUES('integrity-check')"); }
+      catch (e) { needFtsRebuild = true; }
+    }
+    if (needFtsRebuild) db.exec("INSERT INTO items_fts(items_fts) VALUES('rebuild')");
     ftsEnabled = true;
   } catch (e) {
     console.error('[db] FTS5 trigram 不可用，搜索将回退 LIKE:', e.message);
@@ -1167,7 +1175,7 @@ async function runSync(reason) {
     syncState.lastStats = total; syncState.lastFinishedAt = new Date().toISOString();
     console.log(`[sync] ${reason} done: pages=${total.pages} added=${total.added} updated=${total.updated} ${total.durationSec}s`);
   } catch (e) {
-    console.error('[sync] failed:', e.message, '(checkpoints kept; will resume next round)');
+    console.error('[sync] failed:', e && e.stack ? e.stack : e.message, '(checkpoints kept; will resume next round)');
     total.error = e.message; syncState.lastStats = total;
   } finally { syncState.running = false; scheduleTmdbIncremental(); }
   return total;
