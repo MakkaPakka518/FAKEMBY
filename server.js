@@ -154,6 +154,10 @@ try {
        没有这个索引时 SQLite 会扫描整张 items（含 json）再临时排序，
        十万级条目在 EBS 上会把磁盘读满，请求 backlog 后表现为“连不上”。 */
     CREATE INDEX IF NOT EXISTS idx_items_time ON items(vod_time DESC, vod_id DESC);
+    /* 旧版把 type_id<100 的库本体（如短剧 type_id=5）算成 type_id_1=0，
+       掉进孤儿库浏览不到；启动时归位。 */
+    UPDATE items SET type_id_1=type_id
+      WHERE (type_id_1=0 OR type_id_1 IS NULL) AND type_id>0 AND type_id<100;
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS detail_cache(vod_id INTEGER PRIMARY KEY, json TEXT, fetched_at INTEGER);
     CREATE TABLE IF NOT EXISTS userdata(item_id TEXT PRIMARY KEY, json TEXT);
@@ -570,8 +574,14 @@ function episodesOf(vod) {
     return { label: entry.label, index, number: num ? Number(num[1]) : index + 1, sources };
   }).filter(e => e.sources.length);
 }
+/* type_id<100 的是库本体（如短剧 type_id=5、动漫 type_id=4），父类就是自身；
+   旧算法 floor(5/100)=0 把 5431 条短剧掉进 lib 0 孤儿库。 */
+function parentTypeOf(vod) {
+  const t = Number(vod.type_id || 0);
+  return Number(vod.type_id_1 || (t >= 100 ? Math.floor(t / 100) : t));
+}
 function isMovie(vod) {
-  const parent = Number(vod.type_id_1 || Math.floor(Number(vod.type_id || 0) / 100));
+  const parent = parentTypeOf(vod);
   return MOVIE_TYPES.size ? MOVIE_TYPES.has(parent) : parent === 1;
 }
 function epCount(vod) {
@@ -1066,7 +1076,7 @@ function upsertPage(list, firstSeenMode, scanLibType) {
   try {
     for (const v of list) {
       const id = Number(v.vod_id); if (!id) continue;
-      const parent = Number(v.type_id_1 || Math.floor(Number(v.type_id || 0) / 100));
+      const parent = parentTypeOf(v);
       const year = Number(String(v.vod_year || '').slice(0, 4)) || null;
       const score = Number(v.vod_score) || null;
       const json = JSON.stringify(trimVod(v));
@@ -1471,6 +1481,47 @@ async function resumeEntries(uid, start, limit) {
 /* Rex / Forward 聚合时按外部 ID 反查：AnyProviderIdEquals=tmdb.300451,imdb.tt46080257
    真实 Emby 会只返回命中的条目；以前我们忽略该参数，返回整库列表，
    Rex 在几十个结果里匹配不上就表现为“没有聚合到”。 */
+/* 同一 TMDB tv 的多季在源站是多个 vod。聚合时合成一个 Series，
+   /Shows/:id/Seasons 一次返回全部季，免得 Rex 逐季发几十个请求。 */
+function siblingSeasonVods(vodId) {
+  const rec = tmdbMap.get(Number(vodId));
+  if (!rec || rec.mediaType !== 'tv' || !rec.tmdbId) return null;
+  const bySeason = new Map();
+  for (const [id, r] of tmdbMap) {
+    if (r.mediaType !== 'tv' || Number(r.tmdbId) !== Number(rec.tmdbId)) continue;
+    const season = Number(r.season) || 1;
+    const vod = localVod(id);
+    if (!vod) continue;
+    const prev = bySeason.get(season);
+    if (!prev || (epCount(vod) || 0) > (epCount(prev) || 0)) bySeason.set(season, vod);
+  }
+  if (!bySeason.size) return null;
+  return [...bySeason.entries()].sort((a, b) => a[0] - b[0]).map(([, vod]) => vod);
+}
+/* 列表/搜索里同 TMDB 多季只出一条（代表季），Rex 搜索辛普森一家
+   以前拿到 38 条再逐条查 Seasons。 */
+function mergedVodItems(list, uid) {
+  const seen = new Set();
+  const items = [];
+  for (const vod of list) {
+    const mapped = tmdbMap.get(Number(vod.vod_id));
+    if (mapped && mapped.mediaType === 'tv' && mapped.tmdbId) {
+      if (seen.has(Number(mapped.tmdbId))) continue;
+      seen.add(Number(mapped.tmdbId));
+      const siblings = siblingSeasonVods(vod.vod_id);
+      const item = vodItem(siblings && siblings.length ? siblings[0] : vod, uid);
+      if (siblings && siblings.length > 1) {
+        item.Name = item.Name.replace(/第[一二三四五六七八九十百\d]+季$/, '').trim() || item.Name;
+        item.ChildCount = siblings.length;
+        item.RecursiveItemCount = siblings.reduce((n, v) => n + (epCount(v) || 0), 0) || undefined;
+      }
+      items.push(item);
+      continue;
+    }
+    items.push(vodItem(vod, uid));
+  }
+  return items;
+}
 async function itemsByProviderIds(values, types, uid) {
   const vodIds = new Set();
   for (const raw of values) {
@@ -1481,11 +1532,28 @@ async function itemsByProviderIds(values, types, uid) {
     for (const [vodId, rec] of tmdbMap) if (Number(rec.tmdbId) === tmdbId) vodIds.add(vodId);
   }
   const items = [];
+  const seenTv = new Set();
   for (const vodId of vodIds) {
     let vod = db ? localVod(vodId) : null;
     if (!vod) { try { vod = await vodById(vodId); } catch { continue; } }
-    const item = vodItem(vod, uid);
     const mapped = tmdbMap.get(Number(vodId));
+    if (mapped && mapped.mediaType === 'tv' && mapped.tmdbId) {
+      if (seenTv.has(Number(mapped.tmdbId))) continue;
+      seenTv.add(Number(mapped.tmdbId));
+      const siblings = siblingSeasonVods(vodId);
+      if (siblings && siblings.length > 1) vod = siblings[0];
+      const item = vodItem(vod, uid);
+      item.ProviderIds = { ...(item.ProviderIds || {}), Tmdb: String(mapped.tmdbId) };
+      if (siblings && siblings.length > 1) {
+        item.Name = item.Name.replace(/第[一二三四五六七八九十百\d]+季$/, '').trim() || item.Name;
+        item.ChildCount = siblings.length;
+        item.RecursiveItemCount = siblings.reduce((n, v) => n + (epCount(v) || 0), 0) || undefined;
+      }
+      if (types.length && !types.includes(item.Type)) continue;
+      items.push(item);
+      continue;
+    }
+    const item = vodItem(vod, uid);
     if (mapped && mapped.tmdbId) item.ProviderIds = { ...(item.ProviderIds || {}), Tmdb: String(mapped.tmdbId) };
     if (types.length && !types.includes(item.Type)) continue;
     items.push(item);
@@ -1570,7 +1638,7 @@ function baseItem(vod) {
 }
 function vodItem(vod, uid) {
   const movie = isMovie(vod);
-  const parentType = Number(vod.type_id_1 || Math.floor(Number(vod.type_id || 0) / 100));
+  const parentType = parentTypeOf(vod);
   const id = 'czzy-vod-' + vod.vod_id;
   const count = movie ? undefined : epCount(vod);
   const item = {
@@ -1586,6 +1654,11 @@ function vodItem(vod, uid) {
   }
   return item;
 }
+function withTmdbId(item, vod) {
+  const mapped = tmdbMap.get(Number(vod.vod_id));
+  if (mapped && mapped.tmdbId) item.ProviderIds = { ...(item.ProviderIds || {}), Tmdb: String(mapped.tmdbId) };
+  return item;
+}
 function tmdbSeasonFor(vod) {
   const mapped = tmdbMap.get(Number(vod.vod_id));
   const s = mapped && mapped.mediaType === 'tv' ? Number(mapped.season || 0) : 0;
@@ -1594,15 +1667,15 @@ function tmdbSeasonFor(vod) {
 function seasonItem(vod, uid) {
   const id = 'czzy-season-' + vod.vod_id;
   const season = tmdbSeasonFor(vod);
-  return { ...baseItem(vod), Id: id, Name: '第 ' + season + ' 季', Type: 'Season', MediaType: 'Video', IsFolder: true,
+  return withTmdbId({ ...baseItem(vod), Id: id, Name: '第 ' + season + ' 季', Type: 'Season', MediaType: 'Video', IsFolder: true,
     IndexNumber: season, ParentId: 'czzy-vod-' + vod.vod_id, SeriesId: 'czzy-vod-' + vod.vod_id,
-    SeriesName: clean(vod.vod_name), ChildCount: epCount(vod), UserData: ud(id, uid) };
+    SeriesName: clean(vod.vod_name), ChildCount: epCount(vod), UserData: ud(id, uid) }, vod);
 }
 function episodeItem(vod, ep, uid) {
   const id = 'czzy-ep-' + vod.vod_id + '-' + ep.index;
   const sources = mediaSources(id, ep);
   const season = tmdbSeasonFor(vod);
-  return { ...baseItem(vod), Id: id, Name: ep.label, Type: 'Episode', MediaType: 'Video',
+  const item = { ...baseItem(vod), Id: id, Name: ep.label, Type: 'Episode', MediaType: 'Video',
     IndexNumber: ep.number, ParentIndexNumber: season,
     ParentId: 'czzy-season-' + vod.vod_id, SeasonId: 'czzy-season-' + vod.vod_id, SeasonName: '第 ' + season + ' 季',
     SeriesId: 'czzy-vod-' + vod.vod_id, SeriesName: clean(vod.vod_name),
@@ -1612,6 +1685,7 @@ function episodeItem(vod, ep, uid) {
        不像 SenPlayer 会再调 PlaybackInfo；这里提前带上播放源。 */
     Container: 'm3u8', Path: sources[0] ? sources[0].Path : undefined,
     MediaSources: sources, MediaStreams: sources[0] ? sources[0].MediaStreams : undefined };
+  return withTmdbId(item, vod);
 }
 function libraryItem(lib, uid) {
   const cover = libraryCover(lib.type);
@@ -2052,7 +2126,10 @@ async function handleItems(url, uid) {
   if ((m = /^czzy-vod-(\d+)$/.exec(parentId))) {
     const vod = await vodById(m[1]);
     if (isMovie(vod)) return queryResult([], 0, start);
-    return queryResult([seasonItem(vod, uid)], 1, start);
+    const siblings = siblingSeasonVods(m[1]);
+    const vods = siblings && siblings.length ? siblings : [vod];
+    const seasons = vods.map(v => { const it = seasonItem(v, uid); it.ParentId = parentId; it.SeriesId = parentId; return it; });
+    return queryResult(seasons.slice(start, start + limit), seasons.length, start);
   }
   const libMatch = /^czzy-lib-(\d+)$/.exec(parentId);
   const genreMatch = genreIds.length ? /^czzy-genre-(\d+)$/.exec(genreIds[0]) : null;
@@ -2079,7 +2156,7 @@ async function handleItems(url, uid) {
   if (localReady) {
     const { list, total } = queryLocal({ libType, genreType, search, year, types, filters, uid, start, limit,
       sortBy: q.get('SortBy') || '', sortOrder: q.get('SortOrder') || '' });
-    return queryResult(list.map(v => vodItem(v, uid)), total, start);
+    return queryResult(mergedVodItems(list, uid), total, start);
   }
   let fields;
   if (search) fields = { ac: 'videolist', wd: search };
@@ -2088,7 +2165,7 @@ async function handleItems(url, uid) {
   else fields = { ac: 'videolist' };
   if (year) fields.year = year;
   const { list, total } = await windowOf(fields, start, limit);
-  let items = list.map(v => vodItem(v, uid));
+  let items = mergedVodItems(list, uid);
   if (types.length) items = items.filter(it => types.includes(it.Type));
   return queryResult(items, total, start);
 }
@@ -2106,7 +2183,26 @@ async function itemById(id, uid) {
     if (!ep) throw Object.assign(new Error('not found'), { status: 404 });
     return episodeItem(vod, ep, uid);
   }
-  if ((m = /^czzy-vod-(\d+)$/.exec(id))) return vodItem(await vodById(m[1]), uid);
+  if ((m = /^czzy-vod-(\d+)$/.exec(id))) {
+    const vod = await vodById(m[1]);
+    const item = vodItem(vod, uid);
+    if (isMovie(vod)) {
+      /* Rex 看详情的 MediaSources 判断有没有资源，电影以前没带被判没资源。 */
+      try {
+        const detail = await vodDetailById(m[1]);
+        const ep = episodesOf(detail)[0];
+        if (ep) {
+          const sources = mediaSources(id, ep);
+          item.Container = 'm3u8';
+          item.Path = sources[0] ? sources[0].Path : undefined;
+          item.MediaSources = sources;
+          item.MediaStreams = sources[0] ? sources[0].MediaStreams : undefined;
+          if (!item.RunTimeTicks && sources[0]) item.RunTimeTicks = sources[0].RunTimeTicks;
+        }
+      } catch {}
+    }
+    return item;
+  }
   throw Object.assign(new Error('not found'), { status: 404 });
 }
 
@@ -2982,17 +3078,23 @@ const server = http.createServer(async (req, res) => {
     if ((m = /^\/Shows\/([^/]+)\/Seasons$/.exec(path))) {
       const vodId = /^czzy-vod-(\d+)$/.exec(m[1]);
       if (!vodId) return send(res, 200, queryResult([], 0, 0));
-      return send(res, 200, queryResult([seasonItem(await vodById(vodId[1]), uid)], 1, 0));
+      const siblings = siblingSeasonVods(vodId[1]);
+      const vods = siblings && siblings.length ? siblings : [await vodById(vodId[1])];
+      const seasons = vods.map(v => { const it = seasonItem(v, uid); it.ParentId = m[1]; it.SeriesId = m[1]; return it; });
+      return send(res, 200, queryResult(seasons, seasons.length, 0));
     }
     if ((m = /^\/Shows\/([^/]+)\/Episodes$/.exec(path))) {
       const vodId = /^czzy-vod-(\d+)$/.exec(m[1]);
       if (!vodId) return send(res, 200, queryResult([], 0, 0));
-      const vod = await vodDetailById(vodId[1]);
+      const seasonId = /^czzy-season-(\d+)$/.exec(url.searchParams.get('SeasonId') || '');
+      const vod = await vodDetailById(seasonId ? seasonId[1] : vodId[1]);
       const eps = episodesOf(vod).map(ep => episodeItem(vod, ep, uid));
       const start = Number(url.searchParams.get('StartIndex') || 0);
       const limit = Number(url.searchParams.get('Limit') || eps.length);
       return send(res, 200, queryResult(eps.slice(start, start + limit), eps.length, start));
     }
+    if (path === '/Studios' || /^\/Users\/[^/]+\/Studios$/.test(path))
+      return send(res, 200, queryResult([], 0, 0));
     if (path === '/Genres' || /^\/Users\/[^/]+\/Genres$/.test(path)) {
       const parentId = url.searchParams.get('ParentId') || '';
       const lib = /^czzy-lib-(\d+)$/.exec(parentId);
