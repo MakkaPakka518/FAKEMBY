@@ -7,7 +7,7 @@
 # (not an Emby account password — Emby accounts are created in the panel).
 # Non-interactive: FAKEMBY_PORT=8096 FAKEMBY_PANEL_PASSWORD=xxx bash install.sh
 # Dry run:         bash install.sh --dry-run   (prints the plan, changes nothing)
-# Pin version:     FAKEMBY_VERSION=2.1.4 bash install.sh
+# Pin version:     FAKEMBY_VERSION=2.1.5 bash install.sh
 set -euo pipefail
 
 REPO="MakkaPakka518/FAKEMBY"
@@ -52,7 +52,7 @@ if [ -z "$RELEASE_VERSION" ]; then
 fi
 case "$RELEASE_VERSION" in
   [0-9]*.[0-9]*.[0-9]*) ;;
-  *) die "无法确定发布版本（VERSION=$RELEASE_VERSION）；可设置 FAKEMBY_VERSION=2.1.4 后重试" ;;
+  *) die "无法确定发布版本（VERSION=$RELEASE_VERSION）；可设置 FAKEMBY_VERSION=2.1.5 后重试" ;;
 esac
 RELEASE_TAG="v$RELEASE_VERSION"
 

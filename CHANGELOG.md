@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2.1.5 · 2026-12-20
+
+- 合并 PR #1：同一 TMDB 剧的多季在列表/搜索聚合为单个 Series，`/Shows/:id/Seasons` 一次返回全部季，`/Shows/:id/Episodes` 支持 `SeasonId` 指定季；季/集条目补 `ProviderIds.Tmdb`。
+- 电影详情补充 `MediaSources`/`Path`/`Container`/`MediaStreams`，修复 Rex 判断电影无资源；新增 `/Studios` 空响应。
+- 修复 `type_id<100` 的库本体（短剧）掉进孤儿库：启动按配置归位，`type_id_1` 为 `"0"` 时也能正确回退父类，纪录片子分类 `type_id=6` 归回电影库。
+- 多季聚合改为在分页前按同库同 TMDB 合并并返回合并后的 `TotalRecordCount`，避免翻页重复/空页；Series 详情与列表名称/季数/集数一致，Season/Episode 的 `SeriesId` 统一指向合并代表系列；跨库、年份和筛选条件不再被其他库条目覆盖；新增 TMDB tv 索引避免列表全量扫描，`Latest`/`Search/Hints` 同步支持去重合并。
+
 ## 2.1.4 · 2026-12-16
 
 - 修复手动升级或版本变化后在线更新卡片仍显示旧版本状态：`update-state.json` 中上次更新结果的目标版本与当前运行版本不一致时，自动清理旧的 `ok/message/percent/targetVersion/checkedAt` 等状态，不再残留“更新成功，已运行旧版本”。

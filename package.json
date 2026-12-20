@@ -1,6 +1,6 @@
 {
   "name": "fakemby",
-  "version": "2.1.4",
+  "version": "2.1.5",
   "description": "Emby-compatible fake server backed by MacCMS source, with admin panel, multi-user accounts, local SQLite sync, TMDB matching and transactional online updates",
   "main": "server.js",
   "scripts": {
